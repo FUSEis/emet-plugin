@@ -146,6 +146,18 @@ def test_a_resume_is_a_second_run_with_a_trace_of_its_own(transcript, environ, e
     assert len(agent_traces(emet)) == 2
 
 
+def test_a_resume_written_as_a_meta_message_from_the_coordinator_is_a_run_too(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer")
+    hook(transcript, environ, path, "a1", "first answer")
+    prompt = "The coordinator sent a message while you were working:\ncheck again\n\nAddress this before continuing."
+    transcript.agent_prompt(path, prompt, isMeta=True, origin={"kind": "coordinator"})
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    first, second = agent_traces(emet)
+    assert [final_text(finals(env["spans"])[0]) for env in (first, second)] == ["first answer", "second answer"]
+
+
 def test_a_nested_subagent_is_a_trace_of_its_own_and_nothing_is_sent_twice(transcript, environ, emet):
     prompt = launching_turn(transcript)
     outer = transcript.subagent("a1", "toolu_agent", spawnDepth=1)

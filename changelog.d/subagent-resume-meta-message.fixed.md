@@ -1,0 +1,1 @@
+A subagent that is resumed is now sent as a new run again on Claude Code 2.1.305, which writes the resuming message as a meta entry from the coordinator. It was read as part of the first run, so the resumed work was never sent.

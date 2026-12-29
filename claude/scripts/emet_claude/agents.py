@@ -99,6 +99,14 @@ def agent_id_of(path: Path) -> str:
     return path.name[len("agent-") : -len(".jsonl")]
 
 
+def resumes(entry: Entry) -> bool:
+    """Says whether the entry resumes a subagent: Claude Code 2.1.305 writes the message as a meta entry from the coordinator."""
+    origin = entry.get("origin")
+    parts = transcript.content_parts(entry)
+    is_coordinator = isinstance(origin, dict) and origin.get("kind") == "coordinator"
+    return entry.get("type") == "user" and is_coordinator and bool(parts) and not any(part.get("type") == "tool_result" for part in parts)
+
+
 def split_runs(items: Items) -> List[Items]:
     """Splits a subagent's entries into runs. A run starts at a message that is no tool result, after an answer; a resume adds one."""
     runs: List[Items] = []
@@ -112,7 +120,7 @@ def split_runs(items: Items) -> List[Items]:
             if any(part.get("type") == "tool_use" for part in transcript.content_parts(entry)):
                 calling.add(named)
             answered = named not in calling
-        elif transcript.starts_turn(entry) and (answered or not runs):
+        elif (transcript.starts_turn(entry) or resumes(entry)) and (answered or not runs):
             runs.append([])
             answered = False
         if not runs:
