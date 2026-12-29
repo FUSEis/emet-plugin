@@ -79,9 +79,19 @@ def is_uuid(value: Any) -> bool:
     return isinstance(value, str) and UUID_FORM.fullmatch(value) is not None
 
 
+def agent_shaped(verdict: Dict[str, Any]) -> bool:
+    """Says whether the verdict's subagent keys are as settle writes them: both or neither, an id and a type of the plain forms."""
+    if "agent_id" not in verdict and "agent_type" not in verdict:
+        return True
+    kind = verdict.get("agent_type")
+    return bool(pending.plain(verdict.get("agent_id"))) and (
+        kind == "" or (isinstance(kind, str) and report.AGENT_KIND.fullmatch(kind) is not None)
+    )
+
+
 def shaped(verdict: Dict[str, Any]) -> bool:
     """Says whether the verdict has every key settle writes, each of the type and in the form settle writes it. Its time is judged apart."""
-    return (
+    return agent_shaped(verdict) and (
         bool(pending.plain(verdict.get("session_id")))
         and is_uuid(verdict.get("trace_uuid"))
         and all(verdict.get(key) == "" or is_uuid(verdict.get(key)) for key in ("report_uuid", "conversation_uuid"))
@@ -110,7 +120,7 @@ def verdict_problem(name: str, verdict: Any) -> str:
         return OTHER_NAME
     # The text must be one the renderer could have written, with the link these ids give. Nothing else may stand in it
     url = report.link(verdict["endpoint"], verdict["session_id"], verdict["conversation_uuid"])
-    if len(verdict["text"]) > report.TOTAL_LIMIT or not report.is_missed_message(verdict["text"], url):
+    if len(verdict["text"]) > report.TOTAL_LIMIT or not report.is_missed_message(verdict["text"], url, "agent_id" in verdict):
         return BAD_TEXT
     at = timestamps.parse(verdict.get("at"))
     # Also a verdict that names no time

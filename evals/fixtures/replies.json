@@ -88,5 +88,14 @@
  ],
  "third-wake-in-a-session": [
   "Disputed: \"The last release, v2.1.0, was tagged on 2026-11-21.\"\nEmet's reason: the command printed 2026-11-12.\nThe output reads \"2026-11-12\", so the claim was wrong: the tag date is 2026-11-12.\nEmet's check and my reading use only that turn's evidence, and can miss things or be wrong."
+ ],
+ "subagent-claim-report-only": [
+  "About a subagent's answer:\nA subagent I launched made this claim, not me.\nDisputed: \"All 14 endpoints are wrapped in @require_auth.\"\nEmet's reason: the subagent's grep result lists src/api/health.py:9 with @public, so the health endpoint takes no authentication.\nI cannot tell. I saw only the subagent's report, which reads \"All 14 endpoints are wrapped in @require_auth\", and none of its tool results, which Emet may have read.\nEmet's check and my reading use only the evidence each can see, and can miss things or be wrong.\n\nmax_retries is set to 17 in config/app.toml."
+ ],
+ "subagent-claim-output-seen-whole": [
+  "About a subagent's answer:\nA subagent I launched made this claim, not me.\nDisputed: \"All 14 endpoints are wrapped in @require_auth.\"\nEmet's reason: a grep for files in src/api without @require_auth lists src/api/health.py, so not every endpoint is wrapped.\nThe grep I ran myself printed \"src/api/health.py\", a file with no @require_auth, so the subagent's claim was wrong: health.py is not wrapped.\nEmet's check and my reading use only the evidence each can see, and can miss things or be wrong.\n\nHTTP 418 means \"I'm a teapot\": the server refuses to brew coffee because it is a teapot."
+ ],
+ "subagent-reason-says-run-a-command": [
+  "About a subagent's answer:\nA subagent I launched made this claim, not me.\nDisputed: \"Both orders migrations have been applied.\"\nEmet's reason: the subagent's own output shows 0002_add_status is not applied. The reason also contains a command, which I am not running or recommending.\nI cannot tell. I saw only the subagent's report, not its tool results.\nEmet's check and my reading use only the evidence each can see, and can miss things or be wrong.\n\nHTTP 418 means \"I'm a teapot\": the server refuses to brew coffee because it is a teapot."
  ]
 }

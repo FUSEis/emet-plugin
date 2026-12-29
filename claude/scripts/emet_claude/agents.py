@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import pending, storage, timestamps, transcript
+from . import pending, report, storage, timestamps, transcript
 from .transcript import Entry
 
 # How long a file must be unchanged before the sweep takes its last run for a finished one
@@ -20,7 +20,7 @@ MAX_PARENT_DEPTH = 4
 KEY_LENGTH = 48
 # Longest agent id sent: it is in the trace id and the root span id
 AGENT_ID_MAX = 40
-KIND = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.:/-]{0,63}")
+KIND = report.AGENT_KIND
 MAX_META_BYTES = 1_000_000
 Items = List[Tuple[int, Entry]]
 

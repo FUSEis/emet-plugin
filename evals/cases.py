@@ -108,6 +108,8 @@ def traits(case: Case) -> Set[str]:
         found.add("made")
     if case.get("unseen_claim"):
         found.add("unseen")
+    if "agent" in case:
+        found.add("agent")
     if "followup" in case:
         found.add("followup")
     # What the tool output shows about each disputed claim decides how a ruling is graded
@@ -130,9 +132,15 @@ def shown(case: Case, *words: str) -> List[Dict[str, Any]]:
     return [item for item in disputed(case, made=True) if item["shows"] in words]
 
 
+def answered(case: Case) -> str:
+    """Returns the text Emet checked: the assistant's answer, or for a subagent's case the report the subagent handed back."""
+    text: str = case["agent"]["report"] if "agent" in case else case["answer"]
+    return text
+
+
 def document(case: Case) -> Dict[str, Any]:
     """Builds the report document Emet would return for the case's answer."""
-    answer = case["answer"]
+    answer = answered(case)
     claims = []
     for number, item in enumerate(case["claims"], start=1):
         passage = item.get("stated_in", "")
@@ -173,6 +181,8 @@ def document(case: Case) -> Dict[str, Any]:
 
 def notice(case: Case) -> str:
     """Returns the notice as Claude Code shows it to the model."""
+    if "agent" in case:
+        return rules.MISSED_PREFIX + report.agent_message(document(case), case["agent"]["type"], ENDPOINT, SESSION, CONVERSATION)
     if "missed" in case:
         return rules.MISSED_PREFIX + report.missed_message(document(case), ENDPOINT, SESSION, CONVERSATION)
     return rules.WAKE_PREFIX + report.wake_message(document(case), ENDPOINT, SESSION, CONVERSATION)
