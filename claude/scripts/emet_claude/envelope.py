@@ -107,6 +107,12 @@ def agent_of(envelope: Dict[str, Any]) -> str:
     return pending.plain(local.get(pending.AGENT)) if isinstance(local, dict) else ""
 
 
+def agent_type_of(envelope: Dict[str, Any]) -> str:
+    """Returns the type of the subagent an envelope was built for, or "". Read back from a queued file, so checked again."""
+    local = envelope.get(LOCAL)
+    return agents.kind(local.get(pending.AGENT_TYPE)) if isinstance(local, dict) else ""
+
+
 def sendable(envelope: Dict[str, Any]) -> Dict[str, Any]:
     """Returns the envelope as Emet is sent it, without what the plugin keeps for its own files."""
     return {key: value for key, value in envelope.items() if key != LOCAL}
@@ -266,6 +272,12 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
     }
     # Same conversation as the session, and no title: the person's own prompts name it
     envelopes = wrap(
-        config, session_id, run.trace_id, [root, *built.spans], resource(config, first, cwd), "", {pending.AGENT: run.agent_id}
+        config,
+        session_id,
+        run.trace_id,
+        [root, *built.spans],
+        resource(config, first, cwd),
+        "",
+        {pending.AGENT: run.agent_id, **({pending.AGENT_TYPE: kind} if kind else {})},
     )
     return envelopes

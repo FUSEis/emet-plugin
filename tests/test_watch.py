@@ -3734,3 +3734,138 @@ def test_a_folder_at_the_checks_file_leaves_no_descriptor_open(environ, monkeypa
     for fd in opened:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+# A subagent's own trace: read under a quota of its own, and never a wake
+
+
+def deliver_agent(environ, clock, trace, agent_id="a1", agent_type="reviewer", **fields):
+    """Writes the line the sender writes once Emet accepted a subagent's own trace."""
+    deliver(environ, clock, trace, agent_id=agent_id, **({"agent_type": agent_type} if agent_type else {}), **fields)
+
+
+def test_a_flagged_report_on_a_subagents_answer_wakes_no_one_and_comes_with_the_next_prompt(session, environ, emet, clock, capfdbinary):
+    deliver_agent(environ, clock, T1, conversation_uuid=CONVERSATION)
+    emet.report(T1, 200, document())
+    assert stop(session, environ) == 0
+    assert capfdbinary.readouterr() == (b"", b"")
+    assert emet.polled(T1) == 1
+    (check,) = checks.checks(root(environ), SESSION)
+    assert (check["outcome"], check["final"], check["handed"], check["held"]) == ("flagged", True, False, "agent_turn")
+    assert (check["agent_id"], check["agent_type"]) == ("a1", "reviewer")
+    assert f"report {T1} not handed to Claude, agent_turn" in log(environ)
+    (listed,) = status(environ)["checks"]
+    assert (listed["agent_id"], listed["agent_type"], listed["held"]) == ("a1", "reviewer", "agent_turn")
+    assert checks.wakes(checks.checks(root(environ), SESSION)) == 0, "it uses up none of the session's wakes"
+    (saved,) = verdicts.verdicts(root(environ), SESSION)
+    assert saved["handed"] is False and (saved["agent_id"], saved["agent_type"]) == ("a1", "reviewer")
+    assert saved["text"] == report.agent_message(document(), "reviewer", emet.url, SESSION, CONVERSATION)
+    assert prompt(session, environ, capfdbinary, "prompt-2") == saved["text"]
+    assert [outcome for found, outcome, _ in outcomes(environ) if found == T1] == ["flagged", "shown"]
+
+
+def test_a_subagent_report_is_recorded_whatever_its_status_with_the_subagent_named(session, environ, emet, clock):
+    words = {"clear": "clear", "clarified": "clarified", "unchecked": "unchecked", "nothing": "nothing"}
+    traces = {status: str(uuid.UUID(int=number)) for number, status in enumerate(words, start=1)}
+    for status, trace in traces.items():
+        deliver_agent(environ, clock, trace)
+        emet.report(trace, 200, document(status=status))
+    gone = str(uuid.UUID(int=9))
+    deliver_agent(environ, clock, gone, agent_type="")
+    emet.report(gone, 404, "not_assessed")
+    finish(environ, clock)
+    assert stop(session, environ) == 0
+    found = {item["trace_uuid"]: item for item in checks.checks(root(environ), SESSION)}
+    assert {status: found[trace]["outcome"] for status, trace in traces.items()} == words
+    assert all(item["agent_id"] == "a1" for item in found.values())
+    assert found[gone]["outcome"] == "not_assessed" and "agent_type" in found[gone] and found[gone]["agent_type"] == ""
+    assert verdicts.verdicts(root(environ), SESSION) == []
+
+
+def test_subagent_traces_have_a_quota_of_their_own_and_never_take_a_slot_of_the_turns(session, environ, emet, clock):
+    turns = [str(uuid.UUID(int=number)) for number in range(1, 8)]
+    agents = [str(uuid.UUID(int=number)) for number in range(101, 110)]
+    for trace in turns:
+        deliver(environ, clock, trace)
+        emet.report(trace, 202)
+    for trace in agents:
+        deliver_agent(environ, clock, trace)
+        emet.report(trace, 202)
+    assert stop(session, environ) == 0
+    assert [emet.polled(trace) for trace in turns] == [0, 0, 13, 13, 13, 13, 13]
+    assert [emet.polled(trace) for trace in agents] == [0] * 4 + [13] * watch.MAX_WATCHED_AGENTS
+    # Those it asked about for five minutes did not get an outcome of a final kind, and are polled again after a later Stop
+    assert [(trace, outcome) for trace, outcome, final in outcomes(environ) if not final and trace in agents] == [
+        (trace, "timed_out") for trace in agents[4:]
+    ]
+    assert all(item["agent_id"] == "a1" for item in checks.checks(root(environ), SESSION) if item["trace_uuid"] in agents)
+
+
+def test_a_subagent_trace_delivered_after_a_turn_does_not_make_that_turn_newer(session, environ, emet, clock):
+    deliver(environ, clock, T1)
+    deliver_agent(environ, clock, T2, ended=storage.now(clock.now + 5))
+    emet.report(T1, 200, document())
+    emet.report(T2, 202)
+    assert stop(session, environ) == 2
+    (flagged,) = checks.checks(root(environ), SESSION)
+    assert (flagged["trace_uuid"], flagged["handed"]) == (T1, True) and "held" not in flagged
+
+
+def test_a_flagged_subagent_report_does_not_count_toward_the_wakes_and_leaves_them_for_the_turns(
+    session, environ, emet, clock, capfdbinary
+):
+    for number in range(1, watch.WAKE_CAP + 2):
+        trace = str(uuid.UUID(int=number))
+        deliver_agent(environ, clock, trace, agent_id=f"a{number}")
+        emet.report(trace, 200, document())
+    assert stop(session, environ) == 0
+    assert checks.wakes(checks.checks(root(environ), SESSION)) == 0
+    next_turn(session, clock)
+    deliver(environ, clock, T1)
+    emet.report(T1, 200, document())
+    assert stop(session, environ) == 2
+    assert checks.wakes(checks.checks(root(environ), SESSION)) == 1
+
+
+def test_the_hold_reason_of_a_subagents_answer_comes_before_every_other(environ, clock):
+    config_ = config.load(environ)
+    trace = sessions.Trace(
+        T1, clock.now, "", "prompt-1", clock.now - watch.LATE_S - 1, scheduled=True, agent_id="a1", agent_type="reviewer"
+    )
+    stop_ = watch.Stop(SESSION, "", "prompt-1", 0, clock.now, "t", clock.now, clock.steady)
+    found = [{"outcome": "shown", "prompt_id": "prompt-1"}] + [{"handed": True, "outcome": "flagged"}] * watch.WAKE_CAP
+    assert watch.hold_reason(root(environ), config_, stop_, trace, found) == checks.AGENT_TURN
+
+
+def test_a_subagent_that_timed_out_is_recorded_with_its_ids_and_a_turn_never_asked_about_is_not(session, environ, emet, clock):
+    deliver_agent(environ, clock, T1)
+    emet.report(T1, 202)
+    assert stop(session, environ) == 0
+    (timed,) = checks.checks(root(environ), SESSION)
+    assert (timed["outcome"], timed["final"], timed["agent_id"], timed["agent_type"]) == ("timed_out", False, "a1", "reviewer")
+
+
+def test_a_subagent_trace_older_than_a_day_expires_with_its_ids(session, environ, emet, clock):
+    deliver_agent(environ, clock, T1, ago=watch.MAX_AGE_S + 1)
+    finish(environ, clock)
+    assert stop(session, environ) == 0
+    (expired,) = checks.checks(root(environ), SESSION)
+    assert (expired["outcome"], expired["agent_id"]) == ("expired", "a1") and emet.polled(T1) == 0
+
+
+def test_the_status_file_lists_five_subagent_checks_besides_the_five_of_the_turns(session, environ, emet, clock):
+    turns = [str(uuid.UUID(int=number)) for number in range(1, 8)]
+    agents = [str(uuid.UUID(int=number)) for number in range(101, 108)]
+    for trace in turns:
+        deliver(environ, clock, trace)
+        emet.report(trace, 200, document(status="clear"))
+    for trace in agents:
+        deliver_agent(environ, clock, trace)
+        emet.report(trace, 200, document(status="clear"))
+    finish(environ, clock)
+    stop(session, environ)
+    listed = status(environ)["checks"]
+    assert sum(1 for item in listed if "agent_id" in item) == checks.RECENT_AGENT_CHECKS
+    assert sum(1 for item in listed if "agent_id" not in item) == checks.RECENT_CHECKS
+    newest_first = [item["trace_uuid"] for item in reversed(checks.checks(root(environ), SESSION))]
+    assert [item["trace_uuid"] for item in listed if "agent_id" in item] == [trace for trace in newest_first if trace in agents][:5]

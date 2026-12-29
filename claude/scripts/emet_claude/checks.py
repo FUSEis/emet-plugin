@@ -32,6 +32,10 @@ on a schedule), `wake_cap` (the session already had 3 wakes), `newer_turn` (a la
 or been delivered) or `late` (the report was ready more than 60 seconds after its turn ended).
 The first of the five that applies is the one named.
 
+A line about a subagent's own trace names its `agent_id` and `agent_type`. Such a trace is read apart from the turns, never
+wakes Claude and never counts toward the wakes. A flagged one is always `agent_turn`: the subagent's answer, with
+Claude's saved verdict shown with the next prompt, under a cap of its own.
+
 Claude's answer in a `shown_turn` quotes the claims of the earlier verdict, and Emet flags such an
 answer again. So its report is read and recorded, and Claude is never told of it: no wake, and no
 verdict is saved.
@@ -61,10 +65,13 @@ SCHEDULED_TURN = "scheduled_turn"
 CAPPED = "wake_cap"
 NEWER_TURN = "newer_turn"
 LATE = "late"
+# The report is about a subagent's own answer, which never wakes Claude
+AGENT_TURN = "agent_turn"
 
 
-# Checks listed in the status file
+# Checks listed in the status file, and the same number more for subagents' own traces, so they never crowd out the turns
 RECENT_CHECKS = 5
+RECENT_AGENT_CHECKS = 5
 
 
 FLAGGED = report.FLAGGED
@@ -206,6 +213,18 @@ def record(root: Path, session_id: str, trace_uuid: str, outcome: str, ids: Opti
     return True
 
 
+def trimmed(listed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keeps the newest RECENT_CHECKS checks of turns and the newest RECENT_AGENT_CHECKS of subagents' traces, newest first."""
+    left = {False: RECENT_CHECKS, True: RECENT_AGENT_CHECKS}
+    kept = []
+    for item in listed:
+        by_agent = bool(item.get(pending.AGENT))
+        if left[by_agent] > 0:
+            left[by_agent] -= 1
+            kept.append(item)
+    return kept
+
+
 def show(root: Path, check: Optional[Dict[str, Any]] = None, wait: bool = True) -> None:
     """Lists the check in the status file, newest first and once per trace, with the pause of the report reads. Never raises."""
     lock = root / "status.lock"
@@ -221,7 +240,7 @@ def show(root: Path, check: Optional[Dict[str, Any]] = None, wait: bool = True) 
                 saved = status.get("checks")
                 earlier = saved if isinstance(saved, list) else []
                 others = [item for item in earlier if isinstance(item, dict) and item.get("trace_uuid") != check["trace_uuid"]]
-                status["checks"] = [check, *others][:RECENT_CHECKS]
+                status["checks"] = trimmed([check, *others])
             # A time only. The sender's own pause is shown by the sender
             status["reads_paused_until"] = pause.until(root, pause.READS)
             storage.write_json(root / "status.json", status)

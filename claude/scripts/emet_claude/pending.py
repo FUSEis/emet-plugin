@@ -11,8 +11,8 @@ It holds no trace_uuid, so it is never read as a report to fetch. A trace line w
 names a turn that this plugin started or was asked for: the turn after a wake, or a turn one of
 its own commands started. Its report is never read. A trace line with turn_origin names a turn
 Claude Code started on a schedule. Its report is read, and Claude is never woken with it.
-A trace line with agent_id is a subagent's own trace. No reader of turns takes it for one: it is never polled, never
-counts as a newer turn and never wakes Claude.
+A trace line with agent_id (and agent_type) is a subagent's own trace. No reader of turns takes it for one: it never
+counts as a newer turn. Its report is read under a quota of its own and never wakes Claude.
 A trace line also names the turn itself when the sender could: prompt_id is Claude
 Code's id of the turn, and ended is the time of the turn's last entry, in UTC with milliseconds.
 Both stay on this machine. The poller tells by them which turn a report is about.
@@ -41,6 +41,8 @@ TURN_ORIGIN = "turn_origin"
 SCHEDULED = "scheduled"
 # The key that marks a trace line as a subagent's own trace, with the subagent's id. Such a trace is recorded, never polled
 AGENT = "agent_id"
+# The subagent's type, kept with its id so /emet:status can name it
+AGENT_TYPE = "agent_type"
 
 
 def plain(value: Any) -> str:
@@ -124,13 +126,14 @@ def note(
     ended: str = "",
     turn_origin: str = "",
     agent_id: str = "",
+    agent_type: str = "",
 ) -> None:
     """Keeps the id of a turn Emet accepted, with Emet's id of its conversation when the reply gave one.
 
     started_by names what of this plugin started the turn, a hook or a command, and marks the line as one whose report is never read.
     prompt_id and ended name the turn itself: Claude Code's id of it and the time of its last entry.
     turn_origin is "scheduled" for a turn Claude Code started on a schedule, else "".
-    agent_id names the subagent when the trace is its own, else "".
+    agent_id names the subagent when the trace is its own, else "". agent_type is its type, when it has a plain one.
     """
     item: Dict[str, Union[str, int]] = {"trace_uuid": trace_uuid, "at": storage.now(), "endpoint": endpoint}
     if conversation_uuid:
@@ -145,6 +148,8 @@ def note(
         item[TURN_ORIGIN] = turn_origin
     if agent_id:
         item[AGENT] = agent_id
+        if agent_type:
+            item[AGENT_TYPE] = agent_type
     append(root, session_id, item, once=trace_uuid)
 
 

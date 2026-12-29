@@ -11,6 +11,8 @@ its `flagged` line says Claude was not woken ("handed" false), or says it was, n
 session is still running, and the session file holds no wake since. It is shown once, in the session that produced it, one per prompt,
 the newest first, and at most SHOW_CAP times in a session. The verdicts of turns Claude Code started on a schedule
 are counted apart, up to SCHEDULED_SHOW_CAP, so a loop cannot use up the showings of a person's own turns.
+The verdicts on a subagent's own answer are counted apart too, up to AGENT_SHOW_CAP. They are never woken for, and come
+only with a prompt of the person, never into a subagent's own prompts.
 The showing is recorded as `shown` before anything is printed, and the file is removed then, so a crash can lose a showing and never
 repeat one.
 """
@@ -31,12 +33,15 @@ EVENT = "UserPromptSubmit"
 SHOW_CAP = 3
 # The same for the reports of turns Claude Code started on a schedule, counted apart from the ones above
 SCHEDULED_SHOW_CAP = 3
+# The same for the reports on a subagent's own answer
+AGENT_SHOW_CAP = 3
 # A wake handed over less than this long ago may not be in the session file yet, so it is not judged
 HANDED_GRACE_S = 10
 # What a slash command and a shell escape begin with. No model call answers most of them
 NOT_A_PROMPT = ("/", "!")
 # Shown to the user by Claude Code (systemMessage). Fixed words, never text from a report
 USER_LINE = "Emet disputed a claim in an earlier answer of this session. Claude was given Emet's report with this prompt."
+AGENT_USER_LINE = "Emet disputed a claim in an answer from a subagent Claude launched. Claude was given Emet's report with this prompt."
 
 # How a wake begins, as report.render writes it, with its line break as a space
 WAKE_START = f"{report.WAKE_OPENING} {report.WAKE_NOTICE}"
@@ -48,7 +53,8 @@ Entries = List[Tuple[int, Dict[str, Any]]]
 
 def output(text: str) -> bytes:
     """Returns what the hook prints: the verdict as context for Claude, and one line for the user. ASCII, so no pipe can change it."""
-    shown = {"hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": text}, "systemMessage": USER_LINE}
+    user_line = AGENT_USER_LINE if text.startswith(report.AGENT_OPENING) else USER_LINE
+    shown = {"hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": text}, "systemMessage": user_line}
     return json.dumps(shown).encode("ascii")
 
 
@@ -144,10 +150,11 @@ def recorded(found: List[Dict[str, Any]], verdict: Dict[str, Any]) -> Optional[D
     return lines[-1] if lines else None
 
 
-def on_schedule(found: List[Dict[str, Any]], item: Dict[str, Any]) -> bool:
-    """Says whether the report is of a turn Claude Code started on a schedule, by the reason its `flagged` line names."""
+def held_for(found: List[Dict[str, Any]], item: Dict[str, Any]) -> str:
+    """Returns what kind of turn the report is about, by the reason its `flagged` line names: a schedule, a subagent, or "" for neither."""
     line = recorded(found, item)
-    return line is not None and line.get("held") == checks.SCHEDULED_TURN
+    held = line.get("held") if line is not None else ""
+    return held if held in (checks.SCHEDULED_TURN, checks.AGENT_TURN) else ""
 
 
 def remove(root: Path, verdict: Dict[str, Any], why: str = "") -> None:
@@ -208,14 +215,15 @@ def due(root: Path, session_id: str, saved: List[Dict[str, Any]], entries: Entri
             remove(root, verdict, "the conversation was compacted since")
         elif never_given:
             waiting.append(verdict)
-    # Two counts, by the turn the report is about: the prompt does not say who sent it
+    # Three counts, by the turn the report is about: the prompt does not say who sent it
     caps = (
-        (False, SHOW_CAP, f"the session already had {SHOW_CAP} showings"),
-        (True, SCHEDULED_SHOW_CAP, f"the session already had {SCHEDULED_SHOW_CAP} showings for scheduled turns"),
+        ("", SHOW_CAP, f"the session already had {SHOW_CAP} showings"),
+        (checks.SCHEDULED_TURN, SCHEDULED_SHOW_CAP, f"the session already had {SCHEDULED_SHOW_CAP} showings for scheduled turns"),
+        (checks.AGENT_TURN, AGENT_SHOW_CAP, f"the session already had {AGENT_SHOW_CAP} showings for subagents' answers"),
     )
-    for scheduled, cap, why in caps:
-        if sum(1 for item in showings if on_schedule(found, item) is scheduled) >= cap:
-            for verdict in [verdict for verdict in waiting if on_schedule(found, verdict) is scheduled]:
+    for kind, cap, why in caps:
+        if sum(1 for item in showings if held_for(found, item) == kind) >= cap:
+            for verdict in [verdict for verdict in waiting if held_for(found, verdict) == kind]:
                 waiting.remove(verdict)
                 remove(root, verdict, why)
     return sorted(waiting, key=lambda verdict: (saved_at(verdict), verdict["trace_uuid"]), reverse=True)
@@ -265,6 +273,8 @@ def taken(root: Path, hook_input: Mapping[str, Any], environ: Mapping[str, str],
         "revision": verdict["revision"],
         "prompt_version": verdict["prompt_version"],
         "prompt_id": prompt_id,
+        # The showing takes the place of the flagged line in the status file, so it names the subagent too
+        **{key: verdict[key] for key in ("agent_id", "agent_type") if key in verdict},
     }
     # Recorded before it is shown, so a crash in between cannot show it twice. Never waits for the status file
     if not checks.record(root, session_id, verdict["trace_uuid"], checks.SHOWN, ids, wait=False):
