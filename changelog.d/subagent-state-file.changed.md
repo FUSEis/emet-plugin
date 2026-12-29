@@ -1,0 +1,1 @@
+The plugin no longer adds a background subagent's later work to the turn that launched it, as each run is now a trace of its own. The session state file is now version 2. A file of version 1 is read as before, and the subagents finished by then are not sent again.
