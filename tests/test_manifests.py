@@ -314,7 +314,7 @@ def test_the_status_skill_says_once_what_the_check_cannot_do_and_shows_no_text_o
     # The backstop for a report Claude was not woken for
     assert "List every flagged entry, also one Claude already told the user about." in text
     held = check_rows()[checks.FLAGGED][1]
-    for reason in (checks.SHOWN_TURN, checks.SCHEDULED_TURN, checks.CAPPED, checks.NEWER_TURN, checks.LATE):
+    for reason in (checks.SHOWN_TURN, checks.SCHEDULED_TURN, checks.CAPPED, checks.NEWER_TURN, checks.LATE, checks.AGENT_TURN):
         assert f"`{reason}`" in held, reason
     assert f"`{checks.SHOWN_TURN}` (the turn's own prompt carried the notice about an earlier report" in held
     assert f"`{checks.SCHEDULED_TURN}` (Claude Code started the turn on a schedule" in held
@@ -325,6 +325,8 @@ def test_the_status_skill_says_once_what_the_check_cannot_do_and_shows_no_text_o
 
     assert f"is given to Claude with the user's next prompt, for at most {missed.SHOW_CAP} reports in a session" in text
     assert f"such reports are counted apart, also {missed.SCHEDULED_SHOW_CAP} at most" in text
+    assert f"{missed.AGENT_SHOW_CAP} at most, counted apart" in text
+    assert "An entry with an `agent_id` is a subagent's answer" in text
     assert f"already had {watch.WAKE_CAP} notices" in held and f"more than {watch.LATE_S} seconds after the turn ended" in held
     assert f"holds the last {NUMBER_WORDS[checks.RECENT_CHECKS]} outcomes, newest first" in text
     assert "Do not print the contents of the `verdicts` folder" in text
