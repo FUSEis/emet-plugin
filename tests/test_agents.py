@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from emet_claude import agents, checks, commands, pending, sessions, storage, watch
+from emet_claude import agents, checks, commands, pending, sessions, storage, transport, watch
 from helpers import Transcript, links
 
 
@@ -488,3 +488,80 @@ def test_the_trace_ids_of_two_runs_never_equal_a_turn_id(transcript, environ, em
     run = agents.Run("a1", Path("agent-a1.jsonl"), {}, [(0, {"uuid": "1234abcd-0000"})])
     assert run.trace_id == "agent-a1-1234abcd"
     assert agents.Run("a1", Path("x"), {}, [(7, {})]).key == "at7"
+
+
+def test_a_run_lost_to_a_send_that_raised_is_sent_by_a_later_run_and_the_ones_sent_are_not(transcript, environ, emet, monkeypatch):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="answer 0")
+    hook(transcript, environ, path, "a1", "answer 0")
+    transcript.agent_prompt(path, "again")
+    transcript.text("msg_r1", "answer 1", path=path, isSidechain=True, agentId="a1")
+    real = transport.Sender.send
+    calls = []
+
+    def broken(self, envelopes):
+        calls.append(1)
+        raise RuntimeError("send broke")
+
+    monkeypatch.setattr(transport.Sender, "send", broken)
+    hook(transcript, environ, path, "a1", "answer 1")
+    assert len(agent_traces(emet)) == 1 and "subagent send failed RuntimeError" in log(environ)
+    monkeypatch.setattr(transport.Sender, "send", real)
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 2
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 2
+
+
+def test_a_stop_with_no_message_sends_the_last_text_in_the_subagents_own_file(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.text("msg_s1", "The answer is x", path=path, isSidechain=True)
+    transcript.tool_use("msg_s2", "toolu_s2", "Grep", {"pattern": "x"}, path=path, isSidechain=True)
+    transcript.tool_result("toolu_s2", "found x", path=path, isSidechain=True)
+    hook(transcript, environ, path, "a1", "")
+    (final,) = finals(spans_of(emet.envelopes))
+    assert final_text(final) == "The answer is x"
+
+
+def test_a_stop_with_no_message_and_no_text_sends_nothing_and_logs_once(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "secret task")
+    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=path, isSidechain=True)
+    transcript.tool_result("toolu_s1", "found x", path=path, isSidechain=True)
+    hook(transcript, environ, path, "a1", "")
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+    assert log(environ).count("subagent stopped with no answer") == 1
+    assert "secret task" not in log(environ)
+
+
+def test_the_type_and_ids_in_a_meta_file_are_checked_and_capped(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", agent_type="x" * 500, parentAgentId="p" * 200)
+    hook(transcript, environ, path, "a1", "found it")
+    (root_span,) = [span for span in spans_of(emet.envelopes) if span["kind"] == "agent"]
+    assert root_span["name"] == "invoke_agent subagent"
+    assert "gen_ai.agent.name" not in root_span["attributes"] and "claude_code.parent_agent_id" not in root_span["attributes"]
+    odd = transcript.finished_subagent("a2", "bad id\n" * 3, agent_type="evil\ntype")
+    hook(transcript, environ, odd, "a2", "found it")
+    second = [span for span in spans_of(emet.envelopes) if span["kind"] == "agent"][1]
+    assert second["name"] == "invoke_agent subagent"
+    assert "claude_code.parent_tool_call_id" not in second["attributes"]
+
+
+def test_one_validated_agent_id_is_used_in_the_trace_id_and_the_root_span(transcript, environ, emet):
+    launching_turn(transcript)
+    long = "a" * agents.AGENT_ID_MAX
+    path = transcript.finished_subagent(long, "toolu_agent")
+    hook(transcript, environ, path, long, "found it")
+    (sent,) = agent_traces(emet)
+    assert sent["trace_id"].startswith(f"agent-{long}-")
+    assert any(span["span_id"] == f"agent.{long}" for span in sent["spans"])
+    too_long = "b" * (agents.AGENT_ID_MAX + 1)
+    other = transcript.finished_subagent(too_long, "toolu_agent")
+    hook(transcript, environ, other, too_long, "found it")
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 1

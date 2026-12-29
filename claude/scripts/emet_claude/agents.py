@@ -17,6 +17,9 @@ SETTLE_S = 30
 # How many levels of parent agents are followed to the turn that started them
 MAX_PARENT_DEPTH = 4
 KEY_LENGTH = 8
+# Longest agent id sent: it is in the trace id and the root span id
+AGENT_ID_MAX = 40
+KIND = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.:/-]{0,63}")
 MAX_META_BYTES = 1_000_000
 Items = List[Tuple[int, Entry]]
 
@@ -41,7 +44,18 @@ class Run:
 
     @property
     def trace_id(self) -> str:
-        return f"agent-{self.agent_id[:40]}-{self.key}"
+        return f"agent-{self.agent_id}-{self.key}"
+
+
+def agent_id(value: Any) -> str:
+    """Returns the id of a subagent when it is a plain name of at most AGENT_ID_MAX characters, else ""."""
+    named = pending.plain(value)
+    return named if len(named) <= AGENT_ID_MAX else ""
+
+
+def kind(value: Any) -> str:
+    """Returns an agent type when it is a short plain name, else ""."""
+    return value if isinstance(value, str) and KIND.fullmatch(value) else ""
 
 
 def meta_path(path: Path) -> Path:
@@ -76,7 +90,7 @@ def listed(session: Path) -> List[Path]:
         found = sorted(folder.glob("agent-*.jsonl"))
     except OSError:
         return []
-    return [path for path in found if pending.plain(agent_id_of(path)) and transcript.own_subagent_file(session, path)]
+    return [path for path in found if agent_id(agent_id_of(path)) and transcript.own_subagent_file(session, path)]
 
 
 def agent_id_of(path: Path) -> str:
@@ -130,9 +144,23 @@ def runs_of(path: Path, meta: Dict[str, Any], items: Items) -> List[Run]:
     return runs
 
 
+def last_text(items: Items) -> str:
+    """Returns the last text the subagent wrote in the run, or ""."""
+    for _, entry in reversed(items):
+        if entry.get("type") == "assistant":
+            found = "\n".join(part.get("text") or "" for part in transcript.content_parts(entry) if part.get("type") == "text").strip()
+            if found:
+                return found
+    return ""
+
+
 def finish(run: Run, message: str) -> None:
     """Adds the answer the hook named when the file does not end in one yet: Claude Code writes the file after the hook runs."""
-    if not message or ends_in_answer(run.items):
+    if ends_in_answer(run.items):
+        return
+    # A stop with no message: the last text the subagent wrote itself is its answer
+    message = message or last_text(run.items)
+    if not message:
         return
     last_offset, last = run.items[-1]
     entry: Entry = {
@@ -152,7 +180,7 @@ def parent_trace_id(session: Path, meta: Dict[str, Any], turns: List[Items]) -> 
         parent = meta.get("parentAgentId")
         if not parent:
             break
-        found = meta_of(folder / f"agent-{parent}.jsonl") if pending.plain(parent) else None
+        found = meta_of(folder / f"agent-{parent}.jsonl") if agent_id(parent) else None
         if found is None:
             return ""
         meta = found

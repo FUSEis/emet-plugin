@@ -233,7 +233,7 @@ def agent_files(root: Path, session: Path, hook_input: Mapping[str, Any], agent_
     message: Optional[str] = None
     claimed = hook_input.get("agent_transcript_path") if agent_hook else None
     if agent_hook and isinstance(claimed, str) and claimed:
-        agent_id = pending.plain(hook_input.get("agent_id"))
+        agent_id = agents.agent_id(hook_input.get("agent_id"))
         candidate = Path(claimed)
         if agent_id and candidate.name == f"agent-{agent_id}.jsonl" and transcript.own_subagent_file(session, candidate):
             named = candidate
@@ -301,12 +301,15 @@ def send_agents(
         keys: List[str] = []
         ended = 0.0
         going = False
+        failed = False
         done = number(record.get("ended"))
         for run in runs[-1:] if hook else runs:
             # A run older than the newest one sent is sent already, even when its key was trimmed
             if run.key in record.get("runs", []) or (done and run.ended < done) or (not hook and cutoff and run.ended <= cutoff):
                 continue
             last = run is runs[-1]
+            if not run.complete and hook and last:
+                storage.log(root, "subagent stopped with no answer, nothing sent")
             if not run.complete or (last and not hook and (not quiet or meta.get("finished") is False)):
                 going = True
                 continue
@@ -316,13 +319,19 @@ def send_agents(
                     turns = transcript.split_turns(transcript.read_entries(session, 0)[0])[1]
             try:
                 envelopes = envelope.for_agent(config, builder, session_id, run, cwd, agents.parent_trace_id(session, meta, turns))
-                sender.send(envelopes)
             except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
                 storage.log(root, f"subagent skipped {type(error).__name__}")
+            else:
+                try:
+                    sender.send(envelopes)
+                except Exception as error:  # noqa: BLE001 - a run lost to a failed send is tried again by a later run
+                    storage.log(root, f"subagent send failed {type(error).__name__}")
+                    failed = True
+                    break
             keys.append(run.key)
             ended = max(ended, run.ended)
             swept += 1
-        note_agent(state, agent_id, keys, ended, None if going else end)
+        note_agent(state, agent_id, keys, ended, None if going or failed else end)
 
 
 def sent_turns(state: Mapping[str, Any]) -> List[str]:

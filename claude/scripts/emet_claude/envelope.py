@@ -241,11 +241,10 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
     builder.thread(
         items, root_id, opening, built, main=True, since=timestamps.parse(first.get("timestamp")) or times[0], handback=True, nest=False
     )
-    kind = str(run.meta.get("agentType") or "")
-    attributes: Dict[str, Any] = {
-        "claude_code.agent_id": run.agent_id,
-        "claude_code.parent_tool_call_id": str(run.meta.get("toolUseId") or ""),
-    }
+    kind = agents.kind(run.meta.get("agentType"))
+    attributes: Dict[str, Any] = {"claude_code.agent_id": run.agent_id}
+    if pending.plain(run.meta.get("toolUseId")):
+        attributes["claude_code.parent_tool_call_id"] = run.meta["toolUseId"]
     if kind:
         attributes["gen_ai.agent.name"] = kind
     depth = run.meta.get("spawnDepth")
@@ -253,7 +252,7 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
         attributes["claude_code.spawn_depth"] = depth
     if parent_trace_id:
         attributes["claude_code.parent_trace_id"] = parent_trace_id
-    if pending.plain(run.meta.get("parentAgentId")):
+    if agents.agent_id(run.meta.get("parentAgentId")):
         attributes["claude_code.parent_agent_id"] = run.meta["parentAgentId"]
     if opening and opening[2]:
         attributes["emet.redactions"] = opening[2]
