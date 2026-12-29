@@ -301,8 +301,10 @@ def send_agents(
         keys: List[str] = []
         ended = 0.0
         going = False
+        done = number(record.get("ended"))
         for run in runs[-1:] if hook else runs:
-            if run.key in record.get("runs", []) or (not hook and cutoff and run.ended <= cutoff):
+            # A run older than the newest one sent is sent already, even when its key was trimmed
+            if run.key in record.get("runs", []) or (done and run.ended < done) or (not hook and cutoff and run.ended <= cutoff):
                 continue
             last = run is runs[-1]
             if not run.complete or (last and not hook and (not quiet or meta.get("finished") is False)):

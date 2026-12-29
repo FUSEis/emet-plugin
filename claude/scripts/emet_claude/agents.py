@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -15,6 +17,7 @@ SETTLE_S = 30
 # How many levels of parent agents are followed to the turn that started them
 MAX_PARENT_DEPTH = 4
 KEY_LENGTH = 8
+MAX_META_BYTES = 1_000_000
 Items = List[Tuple[int, Entry]]
 
 
@@ -49,9 +52,20 @@ def meta_of(path: Path) -> Optional[Dict[str, Any]]:
     """Returns what Claude Code recorded of a subagent it launched, or None for any other agent: it names no tool call or cannot be read."""
     target = meta_path(path)
     try:
-        meta = storage.loads(target.read_text(encoding="utf-8")) if not target.is_symlink() else None
+        fd = os.open(str(target), storage.READ_FLAGS)
+    except (OSError, ValueError):
+        return None
+    try:
+        opened = os.fstat(fd)
+        # Only a regular file with one name: a pipe or a hard link is refused
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > MAX_META_BYTES:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            meta = storage.loads(handle.read(MAX_META_BYTES).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
+    finally:
+        os.close(fd)
     return meta if isinstance(meta, dict) and isinstance(meta.get("toolUseId"), str) and meta["toolUseId"] else None
 
 

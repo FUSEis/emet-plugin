@@ -390,6 +390,43 @@ def test_the_runs_remembered_of_one_subagent_are_bounded(transcript, environ, em
     assert len(state(environ)["agent_runs"]["a1"]["runs"]) == 2
 
 
+def test_runs_trimmed_from_the_remembered_keys_are_not_sent_again(transcript, environ, emet, monkeypatch):
+    monkeypatch.setattr(commands, "MAX_TRACKED_RUNS", 2)
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="answer 0")
+    hook(transcript, environ, path, "a1", "answer 0")
+    for number in (1, 2, 3):
+        transcript.agent_prompt(path, f"again {number}")
+        transcript.text(f"msg_r{number}", f"answer {number}", path=path, isSidechain=True, agentId="a1")
+        hook(transcript, environ, path, "a1", f"answer {number}")
+    saved = state(environ)
+    del saved["agent_runs"]["a1"]["size"]
+    (root(environ) / "state" / "session-1.json").write_text(json.dumps(saved), encoding="utf-8")
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 4
+
+
+def test_a_meta_file_that_is_not_a_plain_file_is_not_read(transcript, environ, tmp_path):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent")
+    meta = agents.meta_path(path)
+    assert agents.meta_of(path) is not None
+    other = tmp_path / "other.json"
+    other.write_bytes(meta.read_bytes())
+    meta.unlink()
+    try:
+        os.link(other, meta)
+    except (OSError, NotImplementedError):
+        pytest.skip("no hard links here")
+    assert agents.meta_of(path) is None
+    meta.unlink()
+    try:
+        os.mkfifo(meta)
+    except (OSError, AttributeError):
+        pytest.skip("no named pipes here")
+    assert agents.meta_of(path) is None
+
+
 def test_a_state_file_of_the_first_version_is_read_and_the_subagents_finished_by_then_are_not_sent(transcript, environ, emet):
     launching_turn(transcript)
     transcript.finished_subagent("a1", "toolu_agent", answer="sent with its turn")
