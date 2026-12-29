@@ -74,7 +74,7 @@ An administrator can install and configure the plugin for every developer at onc
 
 ## What it sends
 
-Each finished turn becomes one trace in Emet: the prompt, every model call with its token counts, every tool call with its arguments and result, and every subagent the turn launched, with its tool calls. Each subagent run is also sent as a trace of its own, with its model calls and its answer marked as the final answer, so Emet checks it and counts its usage once. Secrets are redacted before anything leaves the machine, and images are replaced by a placeholder. [claude/README.md](claude/README.md) lists exactly what is sent, the three capture modes, and how to turn it off.
+Each finished turn becomes one trace in Emet: the prompt, every model call with its token counts, every tool call with its arguments and result, and every subagent the turn launched, with its tool calls. Each subagent run is also sent as a trace of its own, with its model calls and its answer marked as the final answer, so Emet checks it and counts its usage once., and each trace says whether a person, a schedule, a finished background task, the plugin or a subagent started it, and which trace it came from. Secrets are redacted before anything leaves the machine, and images are replaced by a placeholder. [claude/README.md](claude/README.md) lists exactly what is sent, the three capture modes, and how to turn it off.
 
 ## What you see
 

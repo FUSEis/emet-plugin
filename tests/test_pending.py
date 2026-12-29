@@ -534,6 +534,8 @@ def test_the_turns_identity_is_kept_on_this_machine_and_never_sent(transcript, e
             "end",
             "conversation_title",
             "spans",
+            "trace_role",
+            "initiator",
         }
 
 

@@ -7,9 +7,9 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
-from . import pending, report, storage, timestamps, transcript
+from . import pending, report, spans, storage, timestamps, transcript
 from .transcript import Entry
 
 # How long a file must be unchanged before the sweep takes its last run for a finished one
@@ -21,6 +21,12 @@ KEY_LENGTH = 48
 # Longest agent id sent: it is in the trace id and the root span id
 AGENT_ID_MAX = 40
 KIND = report.AGENT_KIND
+# The tool that sends a message to a running or stopped subagent, which resumes it
+SEND_TOOL = "SendMessage"
+# The server's limits on the agent part of an envelope
+RUN_ID_MAX = 64
+DEPTH_MAX = 32
+RUN_INDEX_MAX = 65535
 MAX_META_BYTES = 1_000_000
 Items = List[Tuple[int, Entry]]
 
@@ -37,6 +43,8 @@ class Run:
     complete: bool = True
     ended: float = 0.0
     started: float = 0.0
+    # Where the run stands among the runs of its agent: 0 for the first, one more for each resume
+    index: int = 0
     key: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -176,7 +184,7 @@ def runs_of(path: Path, meta: Dict[str, Any], items: Items) -> List[Run]:
     runs = []
     for index, part in enumerate(parts):
         # A run a later one follows is over. The last one is over when it ends in an answer
-        run = Run(agent_id_of(path), path, meta, part, index < len(parts) - 1 or ends_in_answer(part))
+        run = Run(agent_id_of(path), path, meta, part, index < len(parts) - 1 or ends_in_answer(part), index=index)
         times = [at.timestamp() for at in timestamps.of(entry for _, entry in part)]
         run.ended = max(times, default=0.0)
         run.started = min(times, default=0.0)
@@ -257,3 +265,166 @@ def parent_trace_id(session: Path, meta: Dict[str, Any], turns: List[Items]) -> 
             ):
                 return transcript.turn_trace_id(turn)
     return ""
+
+
+# Who a run's entries belong to: the trace they were sent in, the agent that wrote them ("" for the session itself) and the entries
+Source = Tuple[str, str, Items]
+
+
+def tool_uses(items: Items) -> Iterator[Tuple[Entry, Dict[str, Any]]]:
+    """Yields each tool call the model made in the entries, with the entry that holds it."""
+    for _, entry in items:
+        if entry.get("type") == "assistant":
+            for part in transcript.content_parts(entry):
+                if part.get("type") == "tool_use" and isinstance(part.get("id"), str):
+                    yield entry, part
+
+
+def agent_sources(session: Path, agent: str) -> List[Source]:
+    """Returns the runs of one subagent of this session as sources, or [] when its file cannot be read or is not a launched agent's."""
+    path = transcript.session_folder(session) / "subagents" / f"agent-{agent}.jsonl"
+    meta = meta_of(path) if agent_id(agent) else None
+    try:
+        read = transcript.read_subagent(session, path, 0) if meta is not None else None
+    except OSError:
+        read = None
+    if meta is None or read is None or not read[0]:
+        return []
+    return [(run.trace_id, run.agent_id, run.items) for run in runs_of(path, meta, read[0])]
+
+
+def thread_sources(turns: List[Items]) -> List[Source]:
+    return [(transcript.turn_trace_id(turn), "", turn) for turn in turns]
+
+
+def other_sources(session: Path, turns: List[Items], skip: str) -> List[Source]:
+    """Returns every turn of the session and every run of its subagents but the one named: where a message to an agent can come from."""
+    found = thread_sources(turns)
+    for path in listed(session):
+        if agent_id_of(path) != skip:
+            found.extend(agent_sources(session, agent_id_of(path)))
+    return found
+
+
+def message_of(call: Dict[str, Any]) -> str:
+    """Returns the text a SendMessage call sends, or ""."""
+    arguments = call.get("input")
+    if isinstance(arguments, dict):
+        for name in ("message", "content"):
+            if isinstance(arguments.get(name), str) and arguments[name].strip():
+                return str(arguments[name].strip())
+    return ""
+
+
+def resumed_ids(items: Items) -> Dict[str, Set[str]]:
+    """Maps a tool call id to the agent ids its result says it resumed, as Claude Code 2.1.305 writes it in toolUseResult."""
+    found: Dict[str, Set[str]] = {}
+    for _, entry in items:
+        result = entry.get("toolUseResult")
+        if entry.get("type") != "user" or not isinstance(result, dict):
+            continue
+        named = {value for value in (result.get("resumedAgentId"), result.get("revivedAgentId")) if isinstance(value, str)}
+        for part in transcript.content_parts(entry):
+            if part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str):
+                found.setdefault(part["tool_use_id"], set()).update(named)
+    return found
+
+
+def sent_to(call: Dict[str, Any], resumed: Set[str], agent: str) -> bool:
+    """Says whether a SendMessage call went to the agent: it names it, or its result says it resumed it."""
+    arguments = call.get("input")
+    named = [arguments.get(name) for name in ("to", "recipient")] if isinstance(arguments, dict) else []
+    return call.get("name") == SEND_TOOL and (agent in named or agent in resumed)
+
+
+def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tuple[str, str, str]]:
+    """Returns (trace id, agent id, call id) of the SendMessage call that resumed the run, or None when it cannot be told for sure.
+
+    The call must go to the run's agent, come before the run, and its text must be in the message that started the run.
+    The latest such call wins. call_id, when given, is the one call asked about, as a notice names it.
+    """
+    prompt = transcript.text_of(run.items[0][1]) if run.items else ""
+    best: Optional[Tuple[float, Tuple[str, str, str]]] = None
+    for trace_id, owner, items in sources:
+        resumed = resumed_ids(items)
+        for entry, call in tool_uses(items):
+            at = timestamps.parse(entry.get("timestamp"))
+            text = message_of(call)
+            if call_id and call["id"] != call_id:
+                continue
+            if at is None or not text or text not in prompt or at.timestamp() > run.started:
+                continue
+            if not sent_to(call, resumed.get(call["id"], set()), run.agent_id):
+                continue
+            if best is None or at.timestamp() >= best[0]:
+                best = (at.timestamp(), (trace_id, owner, call["id"]))
+    return best[1] if best else None
+
+
+def launcher(session: Path, meta: Dict[str, Any], turns: List[Items]) -> Tuple[str, str]:
+    """Returns (trace id, agent id) of what made the Agent call that launched the subagent: a turn, or the run of the agent that nested it.
+
+    The trace id is "" when the call cannot be found. The agent id is "" for a turn.
+    """
+    call = meta.get("toolUseId")
+    outer = agent_id(meta.get("parentAgentId"))
+    sources = agent_sources(session, outer) if outer else thread_sources(turns)
+    for trace_id, owner, items in sources:
+        if any(use["id"] == call for _, use in tool_uses(items)):
+            return trace_id, owner
+    return "", outer
+
+
+def link(kind: str, trace_id: str, agent: str, call_id: str) -> Dict[str, Any]:
+    """Returns one link of an envelope, with only the parts that are known. The span is the call's tool span in the trace it is found in."""
+    found: Dict[str, Any] = {"kind": kind}
+    named = {"trace_id": pending.plain(trace_id), "agent_id": agent_id(agent), "tool_call_id": call_id[:255] if call_id else ""}
+    found.update({name: value for name, value in named.items() if value})
+    if found.get("trace_id") and found.get("tool_call_id") and kind != "delivers":
+        found["span_id"] = spans.span_id("tool", call_id)
+    return found
+
+
+def run_links(session: Path, run: Run, turns: List[Items]) -> List[Dict[str, Any]]:
+    """Returns the one link that makes a run's parent: resumed_by the SendMessage call that resumed it, else launched_by the Agent call.
+
+    An envelope holds one such link. A resumed run whose resuming call cannot be told for sure keeps the launch of the first run.
+    """
+    if run.index > 0:
+        found = resumer(run, other_sources(session, turns, run.agent_id))
+        if found:
+            return [link("resumed_by", found[0], found[1], found[2])]
+    call = run.meta.get("toolUseId")
+    if not isinstance(call, str) or not call:
+        return []
+    trace_id, outer = launcher(session, run.meta, turns)
+    return [link("launched_by", trace_id, outer, call)]
+
+
+def deliveries(session: Path, notices: List[Tuple[str, str]], at: float, load_turns: Callable[[], List[Items]]) -> List[Dict[str, Any]]:
+    """Returns one delivers link for each finished subagent run a notice entry relays, with the trace id the run is sent under.
+
+    A run is named only when the notice's tool call is the one that started it (the Agent call for the first run, the
+    SendMessage call that resumed it for the others) and the run ended before the notice. Anything else is left out.
+    load_turns reads the session's turns, and is called only when a resumed run has to be found.
+    """
+    found: List[Dict[str, Any]] = []
+    for task, call in notices:
+        path = transcript.session_folder(session) / "subagents" / f"agent-{task}.jsonl"
+        meta = meta_of(path) if agent_id(task) else None
+        try:
+            read = transcript.read_subagent(session, path, 0) if meta is not None else None
+        except OSError:
+            read = None
+        if meta is None or read is None or not read[0]:
+            continue
+        runs = [run for run in runs_of(path, meta, read[0]) if run.complete and run.ended <= at]
+        match = [run for run in runs if run.index == 0 and meta.get("toolUseId") == call]
+        if not match:
+            sources = other_sources(session, load_turns(), task) if any(run.index > 0 for run in runs) else []
+            match = [run for run in runs if run.index > 0 and resumer(run, sources, call)][-1:]
+        if match:
+            item = link("delivers", match[-1].trace_id, task, "")
+            if item not in found:
+                found.append(item)
+    return found

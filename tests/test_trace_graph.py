@@ -1,0 +1,316 @@
+"""What each trace says about its class and its place in the session: trace_role, initiator, agent and links."""
+
+import json
+import re
+
+import pytest
+
+from emet_claude import agents, commands, envelope
+from emet_claude import transcript as reader
+from test_agents import agent_traces, hook, launching_turn
+
+
+def run(transcript, environ):
+    commands.process(transcript.hook_input(), environ, wait=0)
+
+
+def turn_traces(emet):
+    return [env for env in emet.envelopes if not env["trace_id"].startswith("agent-")]
+
+
+def notice_text(task, call, result="done"):
+    return (
+        f"<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{call}</tool-use-id>\n"
+        f"<output-file>/tmp/tasks/{task}.output</output-file>\n<status>completed</status>\n"
+        f'<summary>Agent "look around" finished</summary>\n<result>{result}</result>\n</task-notification>'
+    )
+
+
+def launch(trace_id):
+    return {"kind": "launched_by", "trace_id": trace_id, "tool_call_id": "toolu_agent", "span_id": "tool.toolu_agent"}
+
+
+def graph(env):
+    return {key: env[key] for key in ("trace_role", "initiator", "agent", "links") if key in env}
+
+
+@pytest.mark.parametrize(
+    ("make", "expected"),
+    [
+        (lambda t: t.prompt("hi", "typed"), "person"),
+        (lambda t: t.prompt("hi", "queued"), "person"),
+        (lambda t: t.prompt("hi", "suggestion_accepted"), "person"),
+        (lambda t: t.prompt("hi", "sdk"), "person"),
+        (lambda t: t.prompt("hi", None), "person"),
+        (lambda t: t.notice("<task-notification>x</task-notification>"), "notification"),
+        (lambda t: t.meta_turn("run the check", "scheduled"), "schedule"),
+        (lambda t: t.meta_turn("a message", "peer"), "automated"),
+        (lambda t: t.prompt("This session is being continued", None, isCompactSummary=True), "system"),
+    ],
+)
+def test_a_turn_says_who_started_it(transcript, environ, emet, make, expected):
+    make(transcript)
+    transcript.text("msg_1", "ok")
+    run(transcript, environ)
+    (sent,) = emet.envelopes
+    assert (sent["trace_role"], sent["initiator"]) == ("turn", expected)
+    assert "agent" not in sent and "links" not in sent
+
+
+def test_a_turn_a_wake_started_is_system():
+    entry = {"type": "user", "promptSource": "system", "turnOrigin": "task_notification", "origin": {"kind": "task-notification"}}
+    assert reader.initiator(entry, True) == "system"
+    assert reader.initiator(entry, False) == "notification"
+
+
+def test_every_batch_of_a_trace_carries_the_same_fields(transcript, environ, emet, monkeypatch):
+    monkeypatch.setattr(envelope, "MAX_SPANS_PER_BATCH", 1)
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "found it")
+    batches = agent_traces(emet)
+    assert len(batches) > 1
+    assert len({json.dumps(graph(env), sort_keys=True) for env in batches}) == 1
+    transcript.text("msg_done", "ok")
+    run(transcript, environ)
+    turns = turn_traces(emet)
+    assert len(turns) > 1 and len({json.dumps(graph(env), sort_keys=True) for env in turns}) == 1
+
+
+def test_a_run_says_what_it_is_and_who_launched_it(transcript, environ, emet):
+    prompt = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", "Find it", "found it", "general-purpose", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "found it")
+    (sent,) = agent_traces(emet)
+    key = re.sub(r"^agent-a1-", "", sent["trace_id"])
+    assert graph(sent) == {
+        "trace_role": "agent_run",
+        "initiator": "agent",
+        "agent": {"id": "a1", "name": "general-purpose", "run_id": key, "run_index": 0, "depth": 1},
+        "links": [launch(prompt["uuid"])],
+    }
+    root_span = next(span for span in sent["spans"] if span["kind"] == "agent")
+    assert root_span["attributes"]["gen_ai.agent.id"] == root_span["attributes"]["claude_code.agent_id"] == "a1"
+
+
+def test_a_run_whose_launching_call_is_not_in_the_file_names_the_call_only(transcript, environ, emet):
+    transcript.prompt("research it")
+    path = transcript.finished_subagent("a1", "toolu_lost", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "found it")
+    (sent,) = agent_traces(emet)
+    assert sent["links"] == [{"kind": "launched_by", "tool_call_id": "toolu_lost"}]
+
+
+def test_a_nested_run_is_launched_by_the_outer_run(transcript, environ, emet):
+    launching_turn(transcript)
+    outer = transcript.subagent("a1", "toolu_agent", spawnDepth=1)
+    transcript.agent_prompt(outer, "Ask a helper")
+    transcript.tool_use("msg_o1", "toolu_inner", "Agent", {"prompt": "echo"}, path=outer, isSidechain=True)
+    inner = transcript.finished_subagent("a2", "toolu_inner", "echo", "nested answer", spawnDepth=2, parentAgentId="a1")
+    transcript.tool_result("toolu_inner", "nested answer", path=outer, isSidechain=True)
+    transcript.text("msg_o2", "The helper said: nested answer", path=outer, isSidechain=True)
+    hook(transcript, environ, inner, "a2", "nested answer")
+    hook(transcript, environ, outer, "a1", "The helper said: nested answer")
+    nested, parent = agent_traces(emet)
+    assert nested["agent"]["parent_agent_id"] == "a1" and nested["agent"]["depth"] == 2
+    assert nested["links"] == [
+        {
+            "kind": "launched_by",
+            "trace_id": parent["trace_id"],
+            "agent_id": "a1",
+            "tool_call_id": "toolu_inner",
+            "span_id": "tool.toolu_inner",
+        }
+    ]
+    assert "parent_agent_id" not in parent["agent"] and parent["links"][0]["kind"] == "launched_by" and "agent_id" not in parent["links"][0]
+
+
+def resumed_agent(transcript, environ, message="check again", result=True):
+    """A turn launches a subagent, which answers; a later turn resumes it with SendMessage."""
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    transcript.text("msg_1b", "waiting")
+    resuming = transcript.prompt("ask it again")
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "a1", "message": message})
+    if result:
+        transcript.tool_result("toolu_send", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    transcript.agent_prompt(path, f"The coordinator sent a message while you were working:\n{message}")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    return first, resuming
+
+
+def test_a_resumed_run_is_resumed_by_the_message_that_resumed_it(transcript, environ, emet):
+    first, resuming = resumed_agent(transcript, environ)
+    original, again = agent_traces(emet)
+    assert original["agent"]["run_index"] == 0 and again["agent"]["run_index"] == 1
+    assert original["links"][0] == {
+        "kind": "launched_by",
+        "trace_id": first["uuid"],
+        "tool_call_id": "toolu_agent",
+        "span_id": "tool.toolu_agent",
+    }
+    # One parent link only: the server keeps one launched_by or resumed_by for a trace
+    assert again["links"] == [
+        {"kind": "resumed_by", "trace_id": resuming["uuid"], "tool_call_id": "toolu_send", "span_id": "tool.toolu_send"}
+    ]
+
+
+def test_a_resumed_run_with_no_message_found_for_sure_keeps_the_launch(transcript, environ, emet):
+    first, _ = resumed_agent(transcript, environ)
+    path = transcript.folder / "subagents" / "agent-a1.jsonl"
+    transcript.agent_prompt(path, "Something else wrote this: unrelated")
+    transcript.text("msg_third", "third answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "third answer")
+    third = agent_traces(emet)[2]
+    assert third["agent"]["run_index"] == 2
+    assert third["links"] == [launch(first["uuid"])]
+
+
+def test_a_message_found_by_its_result_alone_still_resumes_the_run(transcript, environ, emet):
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    resuming = transcript.prompt("ask it by name")
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "helper", "message": "check again"})
+    transcript.tool_result("toolu_send", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\ncheck again")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    assert agent_traces(emet)[1]["links"][0]["trace_id"] == resuming["uuid"] != first["uuid"]
+
+
+def test_a_message_sent_to_another_agent_does_not_resume_this_one(transcript, environ, emet):
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    transcript.prompt("ask someone else")
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "a9", "message": "check again"})
+    transcript.tool_result("toolu_send", "{}", tool_use_result={"success": True, "resumedAgentId": "a9"})
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\ncheck again")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    assert agent_traces(emet)[1]["links"] == [launch(first["uuid"])]
+
+
+def background_agent(transcript, environ, emet):
+    launching = launching_turn(transcript)
+    transcript.text("msg_wait", "It runs in the background")
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="all done", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "all done")
+    return launching, path
+
+
+def test_a_notification_turn_delivers_the_run_it_relays(transcript, environ, emet):
+    launching, _ = background_agent(transcript, environ, emet)
+    notice = transcript.notice(notice_text("a1", "toolu_agent"))
+    transcript.text("msg_relay", "The agent said all done")
+    run(transcript, environ)
+    (agent,) = agent_traces(emet)
+    relay = next(env for env in turn_traces(emet) if env["trace_id"] == notice["uuid"])
+    assert relay["initiator"] == "notification" and relay["trace_role"] == "turn"
+    assert relay["links"] == [{"kind": "delivers", "trace_id": agent["trace_id"], "agent_id": "a1"}]
+    assert next(env for env in turn_traces(emet) if env["trace_id"] == launching["uuid"])["initiator"] == "person"
+    assert "links" not in next(env for env in turn_traces(emet) if env["trace_id"] == launching["uuid"])
+
+
+def test_a_notification_that_names_no_run_for_sure_sends_no_link(transcript, environ, emet):
+    background_agent(transcript, environ, emet)
+    for task, call in (("a1", "toolu_other"), ("a-unknown", "toolu_agent"), ("a1", "")):
+        transcript.notice(notice_text(task, call))
+        transcript.text(f"msg_{task}{call}", "ok")
+    run(transcript, environ)
+    relays = [env for env in turn_traces(emet) if env["initiator"] == "notification"]
+    assert len(relays) == 3 and not [env for env in relays if "links" in env]
+
+
+def test_a_prompt_that_quotes_a_notification_delivers_nothing(transcript, environ, emet):
+    background_agent(transcript, environ, emet)
+    transcript.prompt(notice_text("a1", "toolu_agent"), "typed")
+    transcript.text("msg_quote", "ok")
+    run(transcript, environ)
+    assert all("links" not in env for env in turn_traces(emet))
+
+
+def test_a_notification_before_the_run_ended_delivers_nothing(transcript, environ, emet):
+    launching_turn(transcript)
+    transcript.text("msg_wait", "waiting")
+    transcript.notice(notice_text("a1", "toolu_agent"))
+    transcript.text("msg_early", "ok")
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="late", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "late")
+    run(transcript, environ)
+    assert all("links" not in env for env in turn_traces(emet))
+
+
+def test_the_notification_of_a_resumed_run_names_the_run_the_message_started(transcript, environ, emet):
+    resumed_agent(transcript, environ)
+    transcript.text("msg_2b", "asked")
+    transcript.notice(notice_text("a1", "toolu_send", "second answer"))
+    transcript.text("msg_relay", "It said second answer")
+    transcript.notice(notice_text("a1", "toolu_agent", "first answer"))
+    transcript.text("msg_relay2", "old news")
+    run(transcript, environ)
+    original, again = agent_traces(emet)
+    second, third = [env for env in turn_traces(emet) if env["initiator"] == "notification"]
+    assert second["links"] == [{"kind": "delivers", "trace_id": again["trace_id"], "agent_id": "a1"}]
+    # The first call's run ended before this notice too, and is the one that call started
+    assert third["links"] == [{"kind": "delivers", "trace_id": original["trace_id"], "agent_id": "a1"}]
+
+
+def test_one_notice_relaying_two_runs_delivers_both(transcript, environ, emet):
+    background_agent(transcript, environ, emet)
+    other = transcript.finished_subagent("a2", "toolu_b", answer="also done", spawnDepth=1)
+    hook(transcript, environ, other, "a2", "also done")
+    transcript.notice(notice_text("a1", "toolu_agent") + "\n" + notice_text("a2", "toolu_b"))
+    transcript.text("msg_relay", "both")
+    run(transcript, environ)
+    relay = next(env for env in turn_traces(emet) if env["initiator"] == "notification")
+    assert [link["agent_id"] for link in relay["links"]] == ["a1", "a2"] and {link["kind"] for link in relay["links"]} == {"delivers"}
+
+
+def test_metadata_mode_sends_no_delivers_link_since_no_run_trace_is_sent(transcript, environ, emet):
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    background_agent(transcript, environ, emet)
+    transcript.notice(notice_text("a1", "toolu_agent"))
+    transcript.text("msg_relay", "ok")
+    run(transcript, environ)
+    assert [env["initiator"] for env in emet.envelopes] == ["person", "notification"] and all("links" not in env for env in emet.envelopes)
+
+
+def test_a_notice_that_cannot_be_read_still_sends_the_turn(transcript, environ, emet, monkeypatch):
+    background_agent(transcript, environ, emet)
+
+    def broken(*args):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(agents, "deliveries", broken)
+    transcript.notice(notice_text("a1", "toolu_agent"))
+    transcript.text("msg_relay", "ok")
+    run(transcript, environ)
+    relay = next(env for env in turn_traces(emet) if env["initiator"] == "notification")
+    assert "links" not in relay
+
+
+def test_a_run_whose_links_cannot_be_read_is_still_sent(transcript, environ, emet, monkeypatch):
+    def broken(*args):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(agents, "run_links", broken)
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent")
+    hook(transcript, environ, path, "a1", "found it")
+    (sent,) = agent_traces(emet)
+    assert sent["trace_role"] == "agent_run" and "links" not in sent
+
+
+def test_notified_reads_only_a_system_notice():
+    text = "\n".join([notice_text("a1", "toolu_x"), notice_text("a1", "toolu_x"), notice_text("b2", "toolu_y")])
+    notice = {"type": "user", "promptSource": "system", "turnOrigin": "task_notification", "message": {"content": text}}
+    assert reader.notified(notice) == [("a1", "toolu_x"), ("b2", "toolu_y")]
+    assert reader.notified({**notice, "promptSource": "typed"}) == []
+    assert reader.notified({**notice, "turnOrigin": "human"}) == []
+    assert reader.notified({**notice, "message": {"content": "<task-notification>\n<task-id>a b</task-id>"}}) == []
+    many = "\n".join(notice_text(f"a{index}", f"toolu_{index}") for index in range(40))
+    assert len(reader.notified({**notice, "message": {"content": many}})) == reader.NOTIFICATIONS_MAX

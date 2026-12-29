@@ -28,6 +28,11 @@ BINARY_PARTS = ("image", "document")
 HANDBACK_TOOL = "SubagentHandback"
 # How Claude Code names a turn a notice started, in turnOrigin and in origin.kind
 NOTICE_ORIGINS = ("task_notification", "task-notification")
+# A finished task in a notice entry: the task id and the id of the tool call that started it, each on a line of its own
+NOTIFICATION = re.compile(
+    r"^<task-notification>\s*<task-id>([A-Za-z0-9_-]{1,100})</task-id>\s*<tool-use-id>([A-Za-z0-9_.:-]{1,255})</tool-use-id>", re.M
+)
+NOTIFICATIONS_MAX = 16
 # How much of a prompt is searched for the plugin's own sentence; a wake is far shorter
 WAKE_SCAN = 64 * 1024
 # How long after the poller handed a report to Claude a turn can still be the one that wake started
@@ -141,6 +146,44 @@ def by_person(entry: Entry) -> bool:
     if source is None:
         return not LOCAL_COMMAND.match(text_of(entry))
     return source in PERSON_SOURCES
+
+
+def is_notice(entry: Entry) -> bool:
+    """Says whether Claude Code names the entry's turn a notice, as a finished background task starts one."""
+    origin = entry.get("origin")
+    named = [name for name in (entry.get("turnOrigin"), origin.get("kind") if isinstance(origin, dict) else None) if name is not None]
+    return (
+        bool(named)
+        and all(isinstance(name, str) and name in NOTICE_ORIGINS for name in named)
+        and entry.get("promptSource") not in PERSON_SOURCES
+    )
+
+
+def initiator(entry: Entry, woken: bool) -> str:
+    """Returns who started the turn, in the words Emet's envelope uses: person, schedule, notification, system or automated."""
+    if woken or entry.get("isCompactSummary"):
+        return "system"
+    if on_schedule(entry):
+        return "schedule"
+    if is_notice(entry):
+        return "notification"
+    # Any other prompt Claude Code generated, such as a message from another session
+    return "automated" if entry.get("promptSource") == "system" else "person"
+
+
+def notified(entry: Entry) -> List[Tuple[str, str]]:
+    """Returns (task id, tool use id) for each finished task a notice entry reports, as Claude Code 2.1.305 writes it.
+
+    The task id of a subagent is its agent id. The tool use id is the call that started that run: the Agent call, or the
+    SendMessage call that resumed it. Only a system notice is read, never a prompt a person typed.
+    """
+    if entry.get("type") != "user" or entry.get("promptSource") != "system" or not is_notice(entry):
+        return []
+    found: List[Tuple[str, str]] = []
+    for match in NOTIFICATION.finditer(text_of(entry)[:WAKE_SCAN]):
+        if (match.group(1), match.group(2)) not in found:
+            found.append((match.group(1), match.group(2)))
+    return found[:NOTIFICATIONS_MAX]
 
 
 def started_by_wake(entry: Entry, handed: Sequence[float] = ()) -> bool:

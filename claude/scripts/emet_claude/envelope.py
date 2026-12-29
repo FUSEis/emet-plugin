@@ -132,9 +132,11 @@ def wrap(
     resource_attrs: Dict[str, Any],
     title: str = "",
     local: Optional[Dict[str, Any]] = None,
+    graph: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Returns the envelopes for one trace. Only the last carries end, so Emet seals the trace once.
 
+    graph holds the trace's class and links (trace_role, initiator, agent, links), sent the same on every envelope.
     local goes on every envelope: the batch that ends the turn may be delivered alone, from the queue, by another session.
     """
     groups = batches(content.clean(spans)) or [[]]
@@ -153,6 +155,8 @@ def wrap(
                 "end": index == len(groups) - 1,
             }
         )
+        if graph:
+            envelope.update(content.clean(graph))
         if title and index == 0:
             envelope["conversation_title"] = content.clean_text(title)
         # Spans were cleaned once, before batching
@@ -204,6 +208,10 @@ def for_turn(
     title = ""
     if transcript.by_person(first) and not woken and capture.keeps_content:
         title = capture.text(text)[0].strip().splitlines()[0][:TITLE_MAX] if text.strip() else ""
+    graph: Dict[str, Any] = {"trace_role": "turn", "initiator": transcript.initiator(first, woken)}
+    deliveries = notice_links(builder, first, woken)
+    if deliveries:
+        graph["links"] = deliveries
     # The turn's own identity for the poller, which cannot tell it from the order turns are delivered in
     local = {"ended": root["ended_at"]}
     if pending.plain(first.get("promptId")):
@@ -214,7 +222,24 @@ def for_turn(
     # Kept on this machine only: the turn is sent as any other, and its report is never read
     if not woken and transcript.own_command(first):
         local[pending.STARTED_BY] = pending.OWN_COMMAND
-    return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local)
+    return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local, graph)
+
+
+def notice_links(builder: Builder, first: transcript.Entry, woken: bool) -> List[Dict[str, Any]]:
+    """Returns a delivers link for each subagent run a task notice relays. None when nothing can be told for sure, and never raises."""
+    notices = [] if woken or not builder.capture.keeps_content else transcript.notified(first)
+    at = timestamps.parse(first.get("timestamp"))
+    if not notices or at is None:
+        return []
+    path = builder.transcript_path
+
+    def load_turns() -> List[List[Tuple[int, transcript.Entry]]]:
+        return transcript.split_turns(transcript.read_entries(path, 0)[0])[1]
+
+    try:
+        return agents.deliveries(path, notices, at.timestamp(), load_turns)
+    except Exception:  # noqa: BLE001 - the transcript format is not a contract; the turn is still sent
+        return []
 
 
 def for_tail(
@@ -234,7 +259,15 @@ def for_tail(
     return wrap(config, session_id, trace_id, built.spans, resource(config, items[0][1], cwd)), built
 
 
-def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run, cwd: str, parent_trace_id: str) -> List[Dict[str, Any]]:
+def for_agent(
+    config: Config,
+    builder: Builder,
+    session_id: str,
+    run: agents.Run,
+    cwd: str,
+    parent_trace_id: str,
+    links: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """Returns the envelopes of one run of a subagent, built from the subagent's own file.
 
     The run's answer is the final output. Subagents it launched are traces of their own, not spans of this one.
@@ -254,7 +287,7 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
         items, root_id, opening, built, main=True, since=timestamps.parse(first.get("timestamp")) or times[0], handback=True, nest=False
     )
     kind = agents.kind(run.meta.get("agentType"))
-    attributes: Dict[str, Any] = {"claude_code.agent_id": run.agent_id}
+    attributes: Dict[str, Any] = {"claude_code.agent_id": run.agent_id, "gen_ai.agent.id": run.agent_id}
     if pending.plain(run.meta.get("toolUseId")):
         attributes["claude_code.parent_tool_call_id"] = run.meta["toolUseId"]
     if kind:
@@ -276,6 +309,18 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
         "ended_at": timestamps.text(max(times)),
         "attributes": attributes,
     }
+    agent: Dict[str, Any] = {"id": run.agent_id, "run_id": run.key[: agents.RUN_ID_MAX]}
+    if kind:
+        agent["name"] = kind
+    if run.index <= agents.RUN_INDEX_MAX:
+        agent["run_index"] = run.index
+    if type(depth) is int and 0 <= depth <= agents.DEPTH_MAX:
+        agent["depth"] = depth
+    if agents.agent_id(run.meta.get("parentAgentId")):
+        agent["parent_agent_id"] = run.meta["parentAgentId"]
+    graph: Dict[str, Any] = {"trace_role": "agent_run", "initiator": "agent", "agent": agent}
+    if links:
+        graph["links"] = links
     # Same conversation as the session, and no title: the person's own prompts name it
     envelopes = wrap(
         config,
@@ -289,5 +334,6 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
             **({pending.AGENT_TYPE: kind} if kind else {}),
             **({pending.NESTED: True} if agents.nested(run.meta) else {}),
         },
+        graph,
     )
     return envelopes
