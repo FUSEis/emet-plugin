@@ -168,6 +168,27 @@ def test_a_resumed_run_with_no_message_found_for_sure_keeps_the_launch(transcrip
     assert third["links"] == [launch(first["uuid"])]
 
 
+def test_a_resume_written_as_a_meta_message_from_the_coordinator_is_a_run_too(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    resuming = transcript.prompt("ask it again")
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "a1", "message": "check again"})
+    transcript.tool_result("toolu_send", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    prompt = "The coordinator sent a message while you were working:\ncheck again\n\nAddress this before continuing."
+    transcript.agent_prompt(path, prompt, isMeta=True, origin={"kind": "coordinator"})
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    original, again = agent_traces(emet)
+    assert again["agent"]["run_index"] == 1 and again["links"][0]["trace_id"] == resuming["uuid"]
+    assert final_text_of(again) == "second answer" and final_text_of(original) == "first answer"
+
+
+def final_text_of(env):
+    (final,) = [span for span in env["spans"] if span.get("is_final_output")]
+    return final["payload"]["output_messages"][0]["parts"][0]["content"]
+
+
 def test_a_message_found_by_its_result_alone_still_resumes_the_run(transcript, environ, emet):
     first = launching_turn(transcript)
     path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
