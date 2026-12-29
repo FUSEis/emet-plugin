@@ -16,7 +16,8 @@ from .transcript import Entry
 SETTLE_S = 30
 # How many levels of parent agents are followed to the turn that started them
 MAX_PARENT_DEPTH = 4
-KEY_LENGTH = 8
+# The run key is the run's first entry uuid; trace ids stay within pending.plain's 100 characters
+KEY_LENGTH = 48
 # Longest agent id sent: it is in the trace id and the root span id
 AGENT_ID_MAX = 40
 KIND = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.:/-]{0,63}")
@@ -35,11 +36,12 @@ class Run:
     # Whether the run ends in an answer. A run no later run follows can still be going on
     complete: bool = True
     ended: float = 0.0
+    started: float = 0.0
     key: str = field(init=False)
 
     def __post_init__(self) -> None:
         first = self.items[0]
-        named = re.sub(r"[^A-Za-z0-9]", "", str(first[1].get("uuid") or ""))[:KEY_LENGTH]
+        named = re.sub(r"[^A-Za-z0-9_-]", "", str(first[1].get("uuid") or ""))[:KEY_LENGTH]
         self.key = named or f"at{first[0]}"
 
     @property
@@ -139,7 +141,9 @@ def runs_of(path: Path, meta: Dict[str, Any], items: Items) -> List[Run]:
     for index, part in enumerate(parts):
         # A run a later one follows is over. The last one is over when it ends in an answer
         run = Run(agent_id_of(path), path, meta, part, index < len(parts) - 1 or ends_in_answer(part))
-        run.ended = max((at.timestamp() for at in timestamps.of(entry for _, entry in part)), default=0.0)
+        times = [at.timestamp() for at in timestamps.of(entry for _, entry in part)]
+        run.ended = max(times, default=0.0)
+        run.started = min(times, default=0.0)
         runs.append(run)
     return runs
 
@@ -155,12 +159,11 @@ def last_text(items: Items) -> str:
 
 
 def finish(run: Run, message: str) -> None:
-    """Adds the answer the hook named when the file does not end in one yet: Claude Code writes the file after the hook runs."""
-    if ends_in_answer(run.items):
-        return
+    """Adds the answer the hook named when the file does not end in it yet: Claude Code writes the file after the hook runs."""
     # A stop with no message: the last text the subagent wrote itself is its answer
     message = message or last_text(run.items)
-    if not message:
+    # The file can end in an earlier answer while the hook names a newer one: the hook's wins
+    if not message or (ends_in_answer(run.items) and message.strip() == last_text(run.items)):
         return
     last_offset, last = run.items[-1]
     entry: Entry = {

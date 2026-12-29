@@ -427,13 +427,14 @@ def test_a_meta_file_that_is_not_a_plain_file_is_not_read(transcript, environ, t
     assert agents.meta_of(path) is None
 
 
-def test_a_state_file_of_the_first_version_is_read_and_the_subagents_finished_by_then_are_not_sent(transcript, environ, emet):
+def test_a_state_file_of_the_first_version_is_read_and_the_subagents_finished_by_then_are_not_sent(transcript, environ, emet, clock):
     launching_turn(transcript)
     transcript.finished_subagent("a1", "toolu_agent", answer="sent with its turn")
     sweep(transcript, environ)
     for_old = state(environ)
     # As 0.2.0 wrote it
     saved = {key: value for key, value in for_old.items() if key not in ("agent_runs", "agents_from")}
+    clock.now = start_of(transcript)
     saved.update(v=1, agents={"a1": {"path": "/x", "trace_id": "t", "parent_span_id": "agent.a1", "offset": 3}})
     (root(environ) / "state" / "session-1.json").write_text(json.dumps(saved))
     emet.requests.clear()
@@ -486,7 +487,7 @@ def test_the_trace_ids_of_two_runs_never_equal_a_turn_id(transcript, environ, em
     first = Transcript(transcript.path.parent, "session-9")
     assert first.session_id != transcript.session_id
     run = agents.Run("a1", Path("agent-a1.jsonl"), {}, [(0, {"uuid": "1234abcd-0000"})])
-    assert run.trace_id == "agent-a1-1234abcd"
+    assert run.trace_id == "agent-a1-1234abcd-0000"
     assert agents.Run("a1", Path("x"), {}, [(7, {})]).key == "at7"
 
 
@@ -565,3 +566,106 @@ def test_one_validated_agent_id_is_used_in_the_trace_id_and_the_root_span(transc
     hook(transcript, environ, other, too_long, "found it")
     sweep(transcript, environ)
     assert len(agent_traces(emet)) == 1
+
+
+def test_two_runs_whose_uuids_share_their_first_characters_have_different_trace_ids(transcript, environ, emet):
+    one = agents.Run("a1", Path("agent-a1.jsonl"), {}, [(0, {"uuid": "12345678-aaaa-4000-8000-000000000001"})])
+    two = agents.Run("a1", Path("agent-a1.jsonl"), {}, [(9, {"uuid": "12345678-bbbb-4000-8000-000000000002"})])
+    assert one.trace_id != two.trace_id
+    # Within the limit of the server and of the plugin's plain ids
+    longest = agents.Run("a" * agents.AGENT_ID_MAX, Path("x"), {}, [(0, {"uuid": "u" * 500})])
+    assert len(longest.trace_id) <= 100 and pending.plain(longest.trace_id)
+
+
+def test_the_answer_the_hook_names_wins_over_an_older_answer_the_file_ends_in(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="old answer")
+    hook(transcript, environ, path, "a1", "new answer")
+    (final,) = finals(spans_of(emet.envelopes))
+    assert final_text(final) == "new answer"
+
+
+def test_the_hook_sends_a_run_an_earlier_missed_hook_left_and_the_newer_run_with_its_own_answer(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="answer 0")
+    # No hook for the first run: the subagent was resumed first
+    transcript.agent_prompt(path, "again")
+    transcript.text("msg_r1", "answer 1", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "answer 1")
+    first, second = agent_traces(emet)
+    assert [final_text(finals(env["spans"])[0]) for env in (first, second)] == ["answer 0", "answer 1"]
+    sweep(transcript, environ)
+    hook(transcript, environ, path, "a1", "answer 1")
+    assert len(agent_traces(emet)) == 2
+
+
+def start_of(transcript):
+    """The second the transcript's next entry gets, as a time for the fake clock."""
+    return 1_792_490_400.0 + transcript.clock
+
+
+def test_content_written_in_metadata_mode_is_never_sent_after_the_mode_changes(transcript, environ, emet, clock):
+    launching_turn(transcript)
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    clock.now = start_of(transcript)
+    sweep(transcript, environ)
+    # A run starts in metadata mode and is still going when the mode changes
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "private task")
+    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=path, isSidechain=True)
+    clock.now = start_of(transcript) + 1
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "sanitized"
+    sweep(transcript, environ)
+    transcript.tool_result("toolu_s1", "private result", path=path, isSidechain=True)
+    transcript.text("msg_s2", "private answer", path=path, isSidechain=True, agentId="a1")
+    clock.now = start_of(transcript) + 1
+    hook(transcript, environ, path, "a1", "private answer")
+    clock.advance(agents.SETTLE_S + 1)
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+    assert "private" not in json.dumps(emet.envelopes)
+    # A run that starts after the change is sent
+    transcript.agent_prompt(path, "public task")
+    transcript.text("msg_s3", "public answer", path=path, isSidechain=True, agentId="a1")
+    clock.now = start_of(transcript) + 1
+    hook(transcript, environ, path, "a1", "public answer")
+    (sent,) = agent_traces(emet)
+    assert final_text(finals(sent["spans"])[0]) == "public answer" and "private" not in json.dumps(emet.envelopes)
+
+
+def test_a_subagent_record_that_is_not_a_mapping_is_read_as_empty_and_logged(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent")
+    hook(transcript, environ, path, "a1", "found it")
+    file = root(environ) / "state" / "session-1.json"
+    for damaged in (["a1"], "a1", 5):
+        saved = state(environ)
+        saved["agent_runs"] = damaged
+        file.write_text(json.dumps(saved), encoding="utf-8")
+        hook(transcript, environ, path, "a1", "found it")
+        assert isinstance(state(environ)["agent_runs"], dict)
+    assert "worker error" not in log(environ) and "subagent record reset" in log(environ)
+    # A record of one subagent with damaged runs is read as having none
+    saved = state(environ)
+    saved["agent_runs"]["a1"]["runs"] = 7
+    file.write_text(json.dumps(saved), encoding="utf-8")
+    hook(transcript, environ, path, "a1", "found it")
+    assert "worker error" not in log(environ)
+
+
+def test_a_session_end_sends_every_finished_run_and_other_hooks_at_most_the_cap(transcript, environ, emet, monkeypatch):
+    monkeypatch.setattr(commands, "MAX_SWEPT_RUNS", 2)
+    launching_turn(transcript)
+    for number in range(5):
+        transcript.finished_subagent(f"a{number}", "toolu_agent", answer=f"answer {number}")
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 2
+    # The next hook of the session, such as a resumed session's start, takes the next ones
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 4
+    commands.run_worker("session-end", json.dumps(transcript.hook_input()).encode(), environ)
+    assert len(agent_traces(emet)) == 5
+    for number in range(5, 9):
+        transcript.finished_subagent(f"a{number}", "toolu_agent", answer=f"answer {number}")
+    commands.run_worker("session-end", json.dumps(transcript.hook_input()).encode(), environ)
+    assert len(agent_traces(emet)) == 9
