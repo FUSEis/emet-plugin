@@ -1,0 +1,152 @@
+"""Subagent runs. Each run is sent as a trace of its own, built from the subagent's own file."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from . import pending, storage, timestamps, transcript
+from .transcript import Entry
+
+# How long a file must be unchanged before the sweep takes its last run for a finished one
+SETTLE_S = 30
+# How many levels of parent agents are followed to the turn that started them
+MAX_PARENT_DEPTH = 4
+KEY_LENGTH = 8
+Items = List[Tuple[int, Entry]]
+
+
+@dataclass
+class Run:
+    """One run of a subagent: from the message that started it to the answer that ended it."""
+
+    agent_id: str
+    path: Path
+    meta: Dict[str, Any]
+    items: Items
+    # Whether the run ends in an answer. A run no later run follows can still be going on
+    complete: bool = True
+    ended: float = 0.0
+    key: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        first = self.items[0]
+        named = re.sub(r"[^A-Za-z0-9]", "", str(first[1].get("uuid") or ""))[:KEY_LENGTH]
+        self.key = named or f"at{first[0]}"
+
+    @property
+    def trace_id(self) -> str:
+        return f"agent-{self.agent_id[:40]}-{self.key}"
+
+
+def meta_path(path: Path) -> Path:
+    return path.with_name(path.name[: -len(".jsonl")] + ".meta.json")
+
+
+def meta_of(path: Path) -> Optional[Dict[str, Any]]:
+    """Returns what Claude Code recorded of a subagent it launched, or None for any other agent: it names no tool call or cannot be read."""
+    target = meta_path(path)
+    try:
+        meta = storage.loads(target.read_text(encoding="utf-8")) if not target.is_symlink() else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return meta if isinstance(meta, dict) and isinstance(meta.get("toolUseId"), str) and meta["toolUseId"] else None
+
+
+def listed(session: Path) -> List[Path]:
+    """Returns the session's own subagent files, oldest name first."""
+    folder = transcript.session_folder(session) / "subagents"
+    try:
+        found = sorted(folder.glob("agent-*.jsonl"))
+    except OSError:
+        return []
+    return [path for path in found if pending.plain(agent_id_of(path)) and transcript.own_subagent_file(session, path)]
+
+
+def agent_id_of(path: Path) -> str:
+    return path.name[len("agent-") : -len(".jsonl")]
+
+
+def split_runs(items: Items) -> List[Items]:
+    """Splits a subagent's entries into runs. A run starts at a message that is no tool result, after an answer; a resume adds one."""
+    runs: List[Items] = []
+    calling: Set[str] = set()
+    answered = True
+    for item in items:
+        entry = item[1]
+        if entry.get("type") == "assistant":
+            message = entry.get("message") or {}
+            named = str(message.get("id") or entry.get("uuid") or "")
+            if any(part.get("type") == "tool_use" for part in transcript.content_parts(entry)):
+                calling.add(named)
+            answered = named not in calling
+        elif transcript.starts_turn(entry) and (answered or not runs):
+            runs.append([])
+            answered = False
+        if not runs:
+            runs.append([])
+        runs[-1].append(item)
+    return runs
+
+
+def ends_in_answer(items: Items) -> bool:
+    """Says whether the run's last entry is a reply with no tool call in it."""
+    last = items[-1][1]
+    if last.get("type") != "assistant":
+        return False
+    named = (last.get("message") or {}).get("id")
+    return not any(
+        part.get("type") == "tool_use"
+        for _, entry in items
+        if entry.get("type") == "assistant" and (entry.get("message") or {}).get("id") == named
+        for part in transcript.content_parts(entry)
+    )
+
+
+def runs_of(path: Path, meta: Dict[str, Any], items: Items) -> List[Run]:
+    parts = split_runs(items)
+    runs = []
+    for index, part in enumerate(parts):
+        # A run a later one follows is over. The last one is over when it ends in an answer
+        run = Run(agent_id_of(path), path, meta, part, index < len(parts) - 1 or ends_in_answer(part))
+        run.ended = max((at.timestamp() for at in timestamps.of(entry for _, entry in part)), default=0.0)
+        runs.append(run)
+    return runs
+
+
+def finish(run: Run, message: str) -> None:
+    """Adds the answer the hook named when the file does not end in one yet: Claude Code writes the file after the hook runs."""
+    if not message or ends_in_answer(run.items):
+        return
+    last_offset, last = run.items[-1]
+    entry: Entry = {
+        "type": "assistant",
+        "uuid": f"final-{run.agent_id}"[:64],
+        "timestamp": last.get("timestamp"),
+        "message": {"id": f"final-{run.agent_id}"[:64], "role": "assistant", "content": [{"type": "text", "text": message}]},
+    }
+    run.items.append((last_offset, entry))
+    run.complete = True
+
+
+def parent_trace_id(session: Path, meta: Dict[str, Any], turns: List[Items]) -> str:
+    """Returns the trace id of the turn whose model call started this subagent, or its chain of subagents. "" when none is found."""
+    folder = transcript.session_folder(session) / "subagents"
+    for _ in range(MAX_PARENT_DEPTH):
+        parent = meta.get("parentAgentId")
+        if not parent:
+            break
+        found = meta_of(folder / f"agent-{parent}.jsonl") if pending.plain(parent) else None
+        if found is None:
+            return ""
+        meta = found
+    wanted = meta.get("toolUseId")
+    for turn in turns:
+        for _, entry in turn:
+            if entry.get("type") == "assistant" and any(
+                part.get("type") == "tool_use" and part.get("id") == wanted for part in transcript.content_parts(entry)
+            ):
+                return transcript.turn_trace_id(turn)
+    return ""

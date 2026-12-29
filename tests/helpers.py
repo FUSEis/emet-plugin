@@ -154,15 +154,39 @@ class Transcript:
         folder.mkdir(exist_ok=True)
         return folder
 
-    def subagent(self, agent_id: str, tool_use_id: str, agent_type: str = "Explore") -> Path:
+    def subagent(self, agent_id: str, tool_use_id: str, agent_type: str = "Explore", **meta: Any) -> Path:
+        """Makes a subagent's file and its meta file. meta adds to what Claude Code writes there, such as spawnDepth and finished."""
         folder = self.folder / "subagents"
         folder.mkdir(exist_ok=True)
         (folder / f"agent-{agent_id}.meta.json").write_text(
-            json.dumps({"agentType": agent_type, "description": "look around", "toolUseId": tool_use_id})
+            json.dumps({"agentType": agent_type, "description": "look around", "toolUseId": tool_use_id, **meta})
         )
         path = folder / f"agent-{agent_id}.jsonl"
         path.write_text("")
         return path
+
+    def agent_prompt(self, path: Path, text: str, **extra: Any) -> Dict[str, Any]:
+        """Writes the message that starts a run of a subagent: its task, or the message that resumes it."""
+        agent = path.name[len("agent-") : -len(".jsonl")]
+        return self.write(
+            {"type": "user", "isSidechain": True, "agentId": agent, "message": {"role": "user", "content": text}, **extra}, path
+        )
+
+    def finished_subagent(
+        self, agent_id: str, tool_use_id: str, prompt: str = "dig", answer: str = "found it", agent_type: str = "Explore", **meta: Any
+    ) -> Path:
+        """Makes a subagent that ran once and answered."""
+        path = self.subagent(agent_id, tool_use_id, agent_type, **meta)
+        self.agent_prompt(path, prompt)
+        self.text(f"msg_{agent_id}_answer", answer, path=path, isSidechain=True, agentId=agent_id)
+        return path
+
+    def handback(self, path: Path, message: str, message_id: str = "msg_handback", closing: Optional[str] = "Done.") -> None:
+        """Ends a subagent the way one in auto mode does: its report in a SubagentHandback call, then a closing word."""
+        self.tool_use(message_id, f"toolu_{message_id}", "SubagentHandback", {"message": message}, path=path, isSidechain=True)
+        self.tool_result(f"toolu_{message_id}", "Report delivered to your caller.", path=path, isSidechain=True)
+        if closing:
+            self.text(f"{message_id}_closing", closing, path=path, isSidechain=True)
 
     def saved_output(self, name: str, text: str) -> Path:
         folder = self.folder / "tool-results"

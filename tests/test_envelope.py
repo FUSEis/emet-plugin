@@ -270,7 +270,7 @@ def test_subagent_spans_nest_under_the_launching_call(transcript):
     transcript.text("msg_s2", "It is in settings.py", path=agent_path, isSidechain=True)
     transcript.tool_result("toolu_agent", "It is in settings.py")
     transcript.text("msg_2", "The config is in settings.py.")
-    _, envelopes, built = build(transcript)[0]
+    _, envelopes, _ = build(transcript)[0]
     spans = [span for env in envelopes for span in env["spans"]]
     (agent,) = by_kind(spans, "agent")
     assert agent["span_id"] == "agent.a1" and agent["parent_span_id"] == "tool.toolu_agent"
@@ -282,7 +282,6 @@ def test_subagent_spans_nest_under_the_launching_call(transcript):
     assert first_inner["payload"]["input_messages"][0]["parts"][0]["content"] == "Find the config"
     # The subagent's first call starts when its prompt was written, as does the agent span
     assert first_inner["started_at"] == agent["started_at"] < first_inner["ended_at"]
-    assert built.agents[0].agent_id == "a1" and built.agents[0].offset == agent_path.stat().st_size
 
 
 def test_large_turns_split_into_batches_and_only_the_last_ends(transcript, monkeypatch):

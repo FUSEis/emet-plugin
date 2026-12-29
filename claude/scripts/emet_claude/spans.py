@@ -15,6 +15,8 @@ SPAN_ID_MAX = 64
 # A message as sent, whether content was left out of it, and how many secrets were redacted
 Opening = Tuple[Dict[str, Any], bool, int]
 ERROR_MESSAGE_MAX = 2000
+# The tool a subagent delivers its report through, in auto mode
+HANDBACK_TOOL = "SubagentHandback"
 
 
 @dataclass
@@ -52,19 +54,8 @@ class Capture:
 
 
 @dataclass
-class AgentThread:
-    """A subagent transcript the turn launched, read up to offset."""
-
-    agent_id: str
-    path: str
-    parent_span_id: str
-    offset: int
-
-
-@dataclass
 class Built:
     spans: List[Dict[str, Any]] = field(default_factory=list)
-    agents: List[AgentThread] = field(default_factory=list)
     final_span_id: Optional[str] = None
 
 
@@ -112,11 +103,16 @@ class Builder:
         built: Built,
         main: bool,
         since: Optional[datetime] = None,
+        handback: bool = False,
+        nest: bool = True,
     ) -> None:
         """Adds the model and tool spans of one thread of entries under parent_span_id. since is when the
         thread's opening message was sent, which is when its first model call started.
 
-        An entry with no readable time takes the time of the entry before it."""
+        An entry with no readable time takes the time of the entry before it.
+
+        handback makes the report a subagent delivers through its handback call the final answer.
+        nest False builds no subagent a call launched."""
         calls: List[Dict[str, Any]] = []
         by_id: Dict[str, Dict[str, Any]] = {}
         tool_calls: Dict[str, Dict[str, Any]] = {}
@@ -164,6 +160,14 @@ class Builder:
                             # Counted on the tool span, which carries these arguments too
                             arguments, removed, _ = self.capture.value(part.get("input"))
                             call["truncated"] = call["truncated"] or removed
+                        report = (part.get("input") or {}).get("message") if isinstance(part.get("input"), dict) else None
+                        if handback and part.get("name") == HANDBACK_TOOL and isinstance(report, str) and report:
+                            # The report is the answer, written as the text of this call
+                            sent, removed, redactions = self.capture.text(report)
+                            call["parts"].append({"type": "text", "content": sent})
+                            call["truncated"] = call["truncated"] or removed
+                            call["redactions"] += redactions
+                            call["handback"] = True
                         call["parts"].append(
                             {"type": "tool_call", "id": part["id"], "name": part.get("name"), "arguments": object_or_string(arguments)}
                         )
@@ -177,13 +181,16 @@ class Builder:
                     pending.append({"role": "tool", "parts": [{"type": "tool_call_response", "id": call_id}]})
                     tool = tool_calls.get(call_id, {"name": "", "input": None, "started_at": previous_ts})
                     built.spans.append(self.tool_span(entry, part, call_id, tool, timestamp, parent_span_id))
-                    self.agent(call_id, tool, built)
+                    if nest:
+                        self.agent(call_id, tool, built)
             previous_ts = timestamp
 
         final_index = None
         if main:
             texts = [index for index, call in enumerate(calls) if any(p["type"] == "text" for p in call["parts"])]
-            final_index = texts[-1] if texts else None
+            handed = [index for index in texts if calls[index].get("handback")]
+            pool = handed or texts
+            final_index = pool[-1] if pool else None
         for index, call in enumerate(calls):
             span = self.model_span(call, parent_span_id, opening, index == final_index)
             if index == final_index:
@@ -281,7 +288,7 @@ class Builder:
             return
         if read is None:
             return
-        items, offset = read
+        items, _ = read
         agent_id = str(meta.get("agentId") or path.stem.replace("agent-", ""))
         agent_span_id = span_id("agent", agent_id)
         times = timestamps.of(entry for _, entry in items)
@@ -303,4 +310,3 @@ class Builder:
             opening = self.message("user", transcript.text_of(items[0][1]), transcript.has_binary(items[0][1]))
             items = items[1:]
         self.thread(items, agent_span_id, opening, built, main=False, since=started)
-        built.agents.append(AgentThread(agent_id=agent_id, path=str(path), parent_span_id=agent_span_id, offset=offset))

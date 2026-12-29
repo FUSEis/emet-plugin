@@ -249,6 +249,13 @@ def split_turns(entries: List[Tuple[int, Entry]]) -> Tuple[List[Tuple[int, Entry
     return head, turns
 
 
+def turn_trace_id(turn: List[Tuple[int, Entry]]) -> str:
+    """Returns the trace id a turn is sent under: the id of its first entry, or its place in the file when it has none."""
+    uuid = turn[0][1].get("uuid")
+    # Without an id every such turn of a session would land on one trace; the place in the file never changes
+    return uuid if isinstance(uuid, str) and uuid else f"turn-at-{turn[0][0]}"
+
+
 def answered(turn: List[Tuple[int, Entry]]) -> bool:
     return any(entry.get("type") == "assistant" for _, entry in turn)
 

@@ -73,23 +73,6 @@ def test_late_entries_join_the_trace_already_sent(transcript, environ, emet):
     assert {span["span_id"] for span in emet.envelopes[1]["spans"]} == {"tool.toolu_late", "model.msg_late"}
 
 
-def test_background_subagent_progress_is_sent_later(transcript, environ, emet):
-    prompt = transcript.prompt("research in the background")
-    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig", "run_in_background": True})
-    agent_path = transcript.subagent("bg1", "toolu_agent")
-    transcript.write({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "dig"}}, agent_path)
-    transcript.tool_result("toolu_agent", "Async agent launched")
-    transcript.text("msg_2", "Started a background agent.")
-    run(transcript, environ)
-    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=agent_path, isSidechain=True)
-    transcript.tool_result("toolu_s1", "found x", path=agent_path, isSidechain=True)
-    run(transcript, environ)
-    late = emet.envelopes[-1]
-    assert late["trace_id"] == prompt["uuid"]
-    assert {span["span_id"] for span in late["spans"]} == {"tool.toolu_s1", "model.msg_s1"}
-    assert all(span["parent_span_id"] == "agent.bg1" for span in late["spans"])
-
-
 def test_unreachable_endpoint_queues_and_retries_in_order(transcript, environ, emet, clock):
     emet.statuses = [503]
     first = finished_turn(transcript)
@@ -197,22 +180,6 @@ def test_a_queued_turn_refused_on_retry_is_dropped_whole_and_no_longer_followed(
     assert kept(environ) == []
 
 
-def test_a_subagent_of_a_refused_turn_is_not_followed(transcript, environ, emet):
-    emet.statuses = [400]
-    transcript.prompt("research in the background")
-    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig", "run_in_background": True})
-    agent_path = transcript.subagent("bg1", "toolu_agent")
-    transcript.write({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "dig"}}, agent_path)
-    transcript.tool_result("toolu_agent", "Async agent launched")
-    transcript.text("msg_2", "Started a background agent.")
-    run(transcript, environ)
-    assert state(environ).get("agents") == {}
-    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=agent_path, isSidechain=True)
-    transcript.tool_result("toolu_s1", "found x", path=agent_path, isSidechain=True)
-    run(transcript, environ)
-    assert len(emet.requests) == 1
-
-
 def test_a_turn_is_no_longer_followed_once_an_addition_to_it_is_refused(transcript, environ, emet):
     prompt = finished_turn(transcript)
     run(transcript, environ)
@@ -250,23 +217,6 @@ def test_a_queued_turn_another_session_saw_refused_is_no_longer_followed_by_its_
     following = finished_turn(owner, "next", "ok")
     run(owner, environ)
     assert emet.envelopes[-1]["trace_id"] == following["uuid"]
-
-
-def test_a_subagent_of_a_turn_another_worker_saw_refused_is_not_followed(transcript, environ, emet):
-    prompt = transcript.prompt("research in the background")
-    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig", "run_in_background": True})
-    agent_path = transcript.subagent("bg1", "toolu_agent")
-    transcript.write({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "dig"}}, agent_path)
-    transcript.tool_result("toolu_agent", "Async agent launched")
-    transcript.text("msg_2", "Started a background agent.")
-    run(transcript, environ)
-    assert "bg1" in state(environ)["agents"]
-    pending.refuse(storage.data_dir(environ), "session-1", prompt["uuid"], 400, emet.url)
-    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=agent_path, isSidechain=True)
-    transcript.tool_result("toolu_s1", "found x", path=agent_path, isSidechain=True)
-    run(transcript, environ)
-    assert len(emet.requests) == 1
-    assert state(environ)["agents"] == {}
 
 
 def queued_batch(environ, session_id, trace_id):
@@ -902,21 +852,46 @@ def test_copied_entries_before_the_first_turn_are_not_added_to_the_turn_sent_las
     assert len(emet.envelopes) == (1 if copy else 2)
 
 
-def test_subagent_stop_does_not_send_the_turn_still_running(transcript, environ, emet):
+def test_subagent_stop_sends_the_subagent_and_not_the_turn_still_running(transcript, environ, emet):
     prompt = transcript.prompt("research it")
     transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
     agent_path = transcript.subagent("s1", "toolu_agent")
     transcript.write({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "dig"}}, agent_path)
     transcript.text("msg_s1", "found it", path=agent_path, isSidechain=True)
     # The subagent finished; the parent turn has a tool call but no answer yet
-    commands.run_worker("subagent-stop", json.dumps(transcript.hook_input()).encode(), environ)
-    assert emet.envelopes == []
+    payload = {**transcript.hook_input(), "agent_id": "s1", "agent_transcript_path": str(agent_path), "last_assistant_message": "found it"}
+    commands.run_worker("subagent-stop", json.dumps(payload).encode(), environ)
+    assert [env["trace_id"][:9] for env in emet.envelopes] == ["agent-s1-"]
     transcript.tool_result("toolu_agent", "found it")
     transcript.text("msg_2", "Here is what the agent found.")
     commands.run_worker("stop", json.dumps(transcript.hook_input()).encode(), environ)
-    assert [env["trace_id"] for env in emet.envelopes] == [prompt["uuid"]]
-    finals = [span["span_id"] for span in emet.spans() if span.get("is_final_output")]
+    assert [env["trace_id"] for env in emet.envelopes][1:] == [prompt["uuid"]]
+    finals = [span["span_id"] for env in emet.envelopes[1:] for span in env["spans"] if span.get("is_final_output")]
     assert finals == ["model.msg_2"]
+
+
+def test_a_refused_turn_does_not_stop_its_subagent_from_being_sent(transcript, environ, emet):
+    emet.statuses = [400]
+    transcript.prompt("research in the background")
+    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig", "run_in_background": True})
+    agent_path = transcript.subagent("bg1", "toolu_agent")
+    transcript.write({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "dig"}}, agent_path)
+    transcript.tool_result("toolu_agent", "Async agent launched")
+    transcript.text("msg_2", "Started a background agent.")
+    run(transcript, environ)
+    assert len(emet.requests) == 1
+    transcript.text("msg_s1", "found it", path=agent_path, isSidechain=True)
+    run(transcript, environ)
+    assert [env["trace_id"][:10] for env in emet.envelopes] == [emet.envelopes[0]["trace_id"][:10], "agent-bg1-"]
+
+
+def test_a_background_subagent_that_finishes_later_is_a_trace_of_its_own_and_adds_nothing_to_its_turn(transcript, environ, emet):
+    agent_path = background_subagent(transcript, environ)
+    turn = emet.envelopes[0]["trace_id"]
+    transcript.text("msg_s1", "found it", path=agent_path, isSidechain=True)
+    run(transcript, environ)
+    assert [env["trace_id"] for env in emet.envelopes].count(turn) == 1
+    assert emet.envelopes[-1]["trace_id"].startswith("agent-bg1-")
 
 
 # Stands for a key an entry does not have
@@ -1370,103 +1345,11 @@ def background_subagent(transcript, environ):
     return agent_path
 
 
-def private_entries(transcript, path):
-    """Writes what a subagent would add later, with words that must never be sent."""
-    transcript.tool_use("msg_p1", "toolu_p1", "Grep", {"pattern": "the private pattern"}, path=path, isSidechain=True)
-    transcript.tool_result("toolu_p1", "the private finding", path=path, isSidechain=True)
-
-
 def rewrite_state(environ, change):
     path = Path(environ["CLAUDE_PLUGIN_DATA"]) / "state" / "session-1.json"
     saved = json.loads(path.read_text(encoding="utf-8"))
     change(saved)
     path.write_text(json.dumps(saved), encoding="utf-8")
-
-
-def test_a_subagent_path_in_the_state_file_that_leaves_the_sessions_folder_is_not_read(transcript, environ, emet, tmp_path):
-    background_subagent(transcript, environ)
-    sent = len(emet.requests)
-    outside = tmp_path / "elsewhere" / "agent-bg1.jsonl"
-    outside.parent.mkdir()
-    outside.write_text("", encoding="utf-8")
-    private_entries(transcript, outside)
-    rewrite_state(environ, lambda saved: saved["agents"]["bg1"].update(path=str(outside), offset=0))
-    run(transcript, environ)
-    assert len(emet.requests) == sent
-    assert "private" not in json.dumps(emet.envelopes)
-    assert state(environ)["agents"] == {}
-    log = (Path(environ["CLAUDE_PLUGIN_DATA"]) / "emet.log").read_text(encoding="utf-8")
-    assert "subagent skipped, its file is outside the session's folder or is a link" in log
-    assert "elsewhere" not in log and "private" not in log
-    # Logged once: the subagent is no longer followed
-    run(transcript, environ)
-    assert (Path(environ["CLAUDE_PLUGIN_DATA"]) / "emet.log").read_text(encoding="utf-8").count("subagent skipped") == 1
-
-
-@pytest.mark.parametrize("where", ["tool-results/agent-bg1.jsonl", "subagents/deeper/agent-bg1.jsonl", "subagents/../../other.jsonl"])
-def test_a_subagent_path_beside_the_subagents_folder_is_not_read(transcript, environ, emet, where):
-    background_subagent(transcript, environ)
-    sent = len(emet.requests)
-    other = transcript.folder / where
-    other.resolve().parent.mkdir(parents=True, exist_ok=True)
-    other.resolve().write_text("", encoding="utf-8")
-    private_entries(transcript, other.resolve())
-    rewrite_state(environ, lambda saved: saved["agents"]["bg1"].update(path=str(other), offset=0))
-    run(transcript, environ)
-    assert len(emet.requests) == sent
-    assert state(environ)["agents"] == {}
-
-
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-@pytest.mark.parametrize("inside", [True, False])
-def test_a_subagent_file_that_became_a_link_is_not_read(transcript, environ, emet, tmp_path, inside):
-    agent_path = background_subagent(transcript, environ)
-    sent = len(emet.requests)
-    # A link is refused wherever it points, also to a file of the folder itself
-    target = agent_path.with_name("agent-other.jsonl") if inside else tmp_path / "outside.jsonl"
-    target.write_text("", encoding="utf-8")
-    private_entries(transcript, target)
-    agent_path.unlink()
-    agent_path.symlink_to(target)
-    rewrite_state(environ, lambda saved: saved["agents"]["bg1"].update(offset=0))
-    run(transcript, environ)
-    assert len(emet.requests) == sent
-    assert "private" not in json.dumps(emet.envelopes)
-    assert state(environ)["agents"] == {}
-    assert "subagent skipped" in (Path(environ["CLAUDE_PLUGIN_DATA"]) / "emet.log").read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize("entry", ["not a record", 7, None, {}, {"path": 7}, {"path": "\x00"}])
-def test_a_damaged_subagent_entry_in_the_state_file_does_not_stop_the_run(transcript, environ, emet, entry):
-    background_subagent(transcript, environ)
-    rewrite_state(environ, lambda saved: saved["agents"].update(bg1=entry))
-    prompt = finished_turn(transcript, "next", "ok")
-    run(transcript, environ)
-    assert emet.envelopes[-1]["trace_id"] == prompt["uuid"]
-    assert "worker error" not in (Path(environ["CLAUDE_PLUGIN_DATA"]) / "emet.log").read_text(encoding="utf-8")
-    assert state(environ)["offset"] == transcript.path.stat().st_size
-
-
-def test_a_subagent_file_removed_from_its_folder_is_still_followed(transcript, environ, emet):
-    agent_path = background_subagent(transcript, environ)
-    agent_path.unlink()
-    run(transcript, environ)
-    assert "bg1" in state(environ)["agents"]
-    assert "subagent skipped" not in (Path(environ["CLAUDE_PLUGIN_DATA"]) / "emet.log").read_text(encoding="utf-8")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-def test_a_subagents_folder_that_became_a_link_is_not_read(transcript, environ, emet, tmp_path):
-    agent_path = background_subagent(transcript, environ)
-    sent = len(emet.requests)
-    elsewhere = tmp_path / "elsewhere"
-    agent_path.parent.rename(elsewhere)
-    private_entries(transcript, elsewhere / agent_path.name)
-    agent_path.parent.symlink_to(elsewhere, target_is_directory=True)
-    run(transcript, environ)
-    assert len(emet.requests) == sent
-    assert state(environ)["agents"] == {}
-    assert "subagent skipped" in (Path(environ["CLAUDE_PLUGIN_DATA"]) / "emet.log").read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
@@ -1485,23 +1368,6 @@ def test_a_subagent_found_in_a_folder_that_is_a_link_is_not_sent_with_its_turn(t
     assert "private" not in json.dumps(emet.envelopes)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-def test_a_subagent_file_swapped_for_a_link_after_the_check_is_not_read(transcript, environ, emet, tmp_path, monkeypatch):
-    agent_path = background_subagent(transcript, environ)
-    sent = len(emet.requests)
-    outside = tmp_path / "outside.jsonl"
-    outside.write_text("", encoding="utf-8")
-    private_entries(transcript, outside)
-    agent_path.unlink()
-    agent_path.symlink_to(outside)
-    rewrite_state(environ, lambda saved: saved["agents"]["bg1"].update(offset=0))
-    # Every check of the path passes, as when the link is put in place just before the open
-    monkeypatch.setattr(commands.transcript, "own_subagent_file", lambda transcript, path: True)
-    run(transcript, environ)
-    assert len(emet.requests) == sent
-    assert "private" not in json.dumps(emet.envelopes)
-
-
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="the platform has no named pipes")
 def test_a_pipe_in_place_of_a_subagent_file_is_refused_without_waiting(transcript, environ, emet):
     agent_path = background_subagent(transcript, environ)
@@ -1517,24 +1383,6 @@ def test_a_pipe_in_place_of_a_subagent_file_is_refused_without_waiting(transcrip
     assert opened == [None]
 
 
-def test_a_subagent_file_with_a_second_name_is_not_read(transcript, environ, emet, tmp_path):
-    agent_path = background_subagent(transcript, environ)
-    sent = len(emet.requests)
-    other = tmp_path / "other.jsonl"
-    other.write_text("", encoding="utf-8")
-    private_entries(transcript, other)
-    agent_path.unlink()
-    try:
-        os.link(other, agent_path)
-    except (OSError, NotImplementedError):
-        pytest.skip("no hard links here")
-    rewrite_state(environ, lambda saved: saved["agents"]["bg1"].update(offset=0))
-    run(transcript, environ)
-    assert len(emet.requests) == sent
-    assert "private" not in json.dumps(emet.envelopes)
-    assert state(environ)["agents"] == {}
-
-
 @pytest.mark.skipif(os.name == "nt", reason="file numbers are not compared on Windows")
 def test_a_subagent_file_opened_through_a_folder_swapped_back_is_refused(transcript, environ, emet, tmp_path, monkeypatch):
     agent_path = background_subagent(transcript, environ)
@@ -1548,22 +1396,6 @@ def test_a_subagent_file_opened_through_a_folder_swapped_back_is_refused(transcr
     handle = commands.transcript.open_subagent_file(transcript.path, agent_path)
     assert handle is not None
     handle.close()
-
-
-@pytest.mark.parametrize(
-    "damage",
-    [{"offset": "far"}, {"offset": [1]}, {"offset": -5}, {"offset": 1.5}, {"offset": {}}, {"trace_id": None}, {"parent_span_id": 7}],
-)
-def test_a_subagent_entry_with_a_damaged_field_is_passed_over_and_the_run_goes_on(transcript, environ, emet, damage):
-    agent_path = background_subagent(transcript, environ)
-    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=agent_path, isSidechain=True)
-    transcript.tool_result("toolu_s1", "found x", path=agent_path, isSidechain=True)
-    rewrite_state(environ, lambda saved: saved["agents"]["bg1"].update(damage))
-    prompt = finished_turn(transcript, "next", "ok")
-    run(transcript, environ)
-    assert emet.envelopes[-1]["trace_id"] == prompt["uuid"]
-    assert "toolu_s1" not in json.dumps(emet.envelopes)
-    assert state(environ)["offset"] == transcript.path.stat().st_size
 
 
 def test_a_file_outside_the_subagents_folder_is_refused_once_it_is_open(transcript, tmp_path):
@@ -1618,7 +1450,7 @@ def state_file(environ):
 def test_the_state_file_names_the_version_of_its_format(transcript, environ, emet):
     finished_turn(transcript)
     run(transcript, environ)
-    assert state(environ)["v"] == commands.STATE_VERSION == 1
+    assert state(environ)["v"] == commands.STATE_VERSION == 2
 
 
 def test_a_state_file_with_no_version_is_read_as_the_first_one(transcript, environ, emet):
@@ -1629,7 +1461,7 @@ def test_a_state_file_with_no_version_is_read_as_the_first_one(transcript, envir
     second = finished_turn(transcript, "And 3 + 3?", "6")
     run(transcript, environ)
     assert [env["trace_id"] for env in emet.envelopes] == [first["uuid"], second["uuid"]]
-    assert state(environ)["v"] == 1
+    assert state(environ)["v"] == 2
 
 
 def test_a_key_of_the_state_file_this_version_does_not_know_is_kept(transcript, environ, emet):
@@ -1642,7 +1474,7 @@ def test_a_key_of_the_state_file_this_version_does_not_know_is_kept(transcript, 
     assert len(emet.envelopes) == 2
 
 
-@pytest.mark.parametrize("version", [2, 10**30, 0, -1, "1", "2", True, 1.0, None, [1]])
+@pytest.mark.parametrize("version", [3, 10**30, 0, -1, "1", "2", True, 1.0, None, [1]])
 def test_a_session_whose_state_file_is_of_an_unknown_version_is_neither_sent_again_nor_moved(transcript, environ, emet, version):
     first = finished_turn(transcript)
     run(transcript, environ)
@@ -1660,7 +1492,7 @@ def test_a_session_whose_state_file_is_of_an_unknown_version_is_neither_sent_aga
     # The run still ends for a reader of the session's file
     assert [line["queued"] for line in pending.lines(storage.data_dir(environ), "session-1") if "finished" in line] == [0, 0, 0]
     # A plugin that knows the version finds the place as it was left, and sends what waited once
-    rewrite_state(environ, lambda saved: saved.update(v=1))
+    rewrite_state(environ, lambda saved: saved.update(v=2))
     run(transcript, environ)
     assert [env["trace_id"] for env in emet.envelopes] == [first["uuid"], second["uuid"]]
 
@@ -1669,7 +1501,7 @@ def test_a_session_left_alone_over_its_state_file_still_sends_what_waits_in_the_
     root = storage.data_dir(environ)
     finished_turn(transcript)
     run(transcript, environ)
-    rewrite_state(environ, lambda saved: saved.update(v=2))
+    rewrite_state(environ, lambda saved: saved.update(v=3))
     newer = state_file(environ).read_bytes()
     finished_turn(transcript, "And 3 + 3?", "6")
     queued_batch(environ, "session-0", "turn-a")
@@ -1693,7 +1525,7 @@ def test_a_session_left_alone_over_its_state_file_still_sends_what_waits_in_the_
 def test_the_queue_is_flushed_under_its_lock_when_a_session_is_left_alone(transcript, environ, emet, monkeypatch):
     finished_turn(transcript)
     run(transcript, environ)
-    rewrite_state(environ, lambda saved: saved.update(v=2))
+    rewrite_state(environ, lambda saved: saved.update(v=3))
     queued_batch(environ, "session-0", "turn-a")
     held, sent = [], []
     locked, post = storage.locked, transport.post

@@ -235,17 +235,20 @@ def background_agent(transcript):
     return path
 
 
-def test_subagent_progress_with_no_times_is_skipped_once_and_later_progress_is_sent(transcript, environ, emet):
+def test_a_subagent_run_with_no_times_is_skipped_once_and_a_later_run_is_sent(transcript, environ, emet):
     path = background_agent(transcript)
-    run(transcript, environ)
+    path.write_text("")
+    transcript.agent_prompt(path, "dig", timestamp="")
     transcript.text("msg_s1", "halfway", path=path, isSidechain=True, timestamp="")
     run(transcript, environ)
     run(transcript, environ)
     assert len(emet.envelopes) == 1
-    assert status(environ)["skipped_turns"] == 1
+    assert "skipped_turns" not in status(environ)
+    assert log(environ).count("subagent skipped Unreadable") == 1
+    transcript.agent_prompt(path, "again")
     transcript.text("msg_s2", "done", path=path, isSidechain=True)
     run(transcript, environ)
-    assert [span["span_id"] for span in emet.envelopes[-1]["spans"]] == ["model.msg_s2"]
+    assert [span["span_id"] for span in emet.envelopes[-1]["spans"] if span["kind"] == "model"] == ["model.msg_s2"]
 
 
 def test_a_subagent_with_no_times_takes_the_time_of_the_call_that_launched_it(transcript, environ, emet):
@@ -362,6 +365,7 @@ def test_a_subagent_file_that_cannot_be_read_costs_the_subagent_not_the_turn(tra
     assert [item["trace_id"] for item in emet.envelopes] == [prompt["uuid"]]
     assert {span["span_id"] for span in emet.envelopes[0]["spans"]} == {"turn", "model.msg_1", "tool.toolu_agent", "model.msg_2"}
     assert "skipped_turns" not in status(environ)
+    assert "subagent skipped, its file cannot be read or is a link" in log(environ)
 
 
 def test_a_saved_tool_output_that_cannot_be_read_falls_back_to_the_result_in_the_transcript(transcript, environ, emet, monkeypatch):

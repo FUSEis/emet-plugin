@@ -24,8 +24,8 @@ TAIL_BYTES = 1024 * 1024
 AHEAD_BYTES = 1024 * 1024
 
 
-# Keys that mark a pending line as something other than a delivered turn
-NOT_A_TRACE = ("finished", "skipped", "refused")
+# Keys that mark a pending line as something other than a delivered turn: a subagent's trace is one
+NOT_A_TRACE = ("finished", "skipped", "refused", pending.AGENT)
 
 
 @dataclass(frozen=True)

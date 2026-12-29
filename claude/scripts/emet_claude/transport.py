@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import VERSION, pause, pending, storage
 from .config import Config
-from .envelope import REPOSITORY_ATTRIBUTE, sendable, started_by, turn_identity
+from .envelope import REPOSITORY_ATTRIBUTE, agent_of, sendable, started_by, turn_identity
 
 TIMEOUT_S = 15
 KEY_CHECK_TIMEOUT_S = 5
@@ -274,7 +274,16 @@ class Sender:
             mark = started_by(envelope)
             if outcome.trace_uuid and (envelope.get("end") is True or mark):
                 endpoint = str(getattr(self.config, "endpoint", ""))
-                pending.note(self.root, session_id, outcome.trace_uuid, endpoint, outcome.conversation_uuid, mark, *turn_identity(envelope))
+                pending.note(
+                    self.root,
+                    session_id,
+                    outcome.trace_uuid,
+                    endpoint,
+                    outcome.conversation_uuid,
+                    mark,
+                    *turn_identity(envelope),
+                    agent_of(envelope),
+                )
         else:
             self.failures.append(outcome)
         if outcome.delivered or outcome.final:
