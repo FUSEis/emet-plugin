@@ -12,7 +12,7 @@ The plugin runs as you, inside Claude Code's hooks. It holds one credential, the
 
 ### What it reads
 
-- **The session transcript** Claude Code names in the hook input, and in the folder Claude Code keeps beside it, that session's subagent transcripts and the tool outputs Claude Code saved to disk. A path the transcript or a `SubagentStop` hook names is used only when it resolves into that folder.
+- **The session transcript** Claude Code names in the hook input, and in the folder Claude Code keeps beside it, that session's subagent transcripts and the tool outputs Claude Code saved to disk. A path the transcript or a `SubagentStop` hook names is used only when it resolves into that folder. From the transcript it also takes, to link traces, the ids in a background task's notice (the task and the call that started it), the text and target of a `SendMessage` call and its result, and who started each turn. A notice is read only when Claude Code marks the turn a system notice, never in a prompt a person typed, and a link is sent only when the notice's ids match a subagent file of the session. These are sent as ids and names, not content.
 - **Claude Code's account file** (`~/.claude.json`, or the one in `CLAUDE_CONFIG_DIR`), for one value, `oauthAccount.emailAddress`. It is not read when `emet_email` is set.
 - **Its options**, from the environment Claude Code gives a hook.
 - **Its own data folder**, listed file by file in [claude/README.md](claude/README.md#where-data-goes-and-what-stays-local).

@@ -325,6 +325,8 @@ def send_agents(
             continue
         # Read again at each file: remembering a subagent can move it
         cutoff = max(number(state.get("agents_from")), number(state.get("agents_forgotten")))
+        # Only what was never sent has no trace to link to; a forgotten subagent was sent
+        unsent_from = number(state.get("agents_from"))
         try:
             info = file.stat()
         except OSError:
@@ -379,7 +381,8 @@ def send_agents(
                 with contextlib.suppress(OSError):
                     turns = transcript.split_turns(transcript.read_entries(session, 0)[0])[1]
             try:
-                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, agents.parent_trace_id(session, meta, turns))
+                parent = agents.parent_trace_id(session, meta, turns)
+                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, parent, links_of(session, run, turns, unsent_from))
             except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
                 storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
             else:
@@ -394,6 +397,14 @@ def send_agents(
             stretches.append((run.items[0][0], max(offset for offset, _ in run.items)))
             swept += 1
         note_agent(state, agent_id, keys, ended, None if going or failed else end, stretches)
+
+
+def links_of(session: Path, run: agents.Run, turns: List[List[Tuple[int, transcript.Entry]]], cutoff: float = 0.0) -> List[Dict[str, Any]]:
+    """Returns the link that makes a run's parent. A run whose parent cannot be found is still sent, with no link."""
+    try:
+        return agents.run_links(session, run, turns, cutoff)
+    except Exception:  # noqa: BLE001 - the transcript format is not a contract
+        return []
 
 
 def sent_turns(state: Mapping[str, Any]) -> List[str]:
@@ -502,6 +513,12 @@ def process(
 
         # The poller's own record of its wakes, which a turn must follow to be taken for one a wake started
         handed = checks.handed_times(root, session_id) if turns else []
+        # What send_agents skips below: nothing written in metadata mode, or before the change out of it, is sent
+        cutoff = (
+            pause.clock()
+            if config.capture_mode == "metadata" or state.get("capture_mode") == "metadata"
+            else number(state.get("agents_from"))
+        )
         if head and state.get("last_trace"):
             tail = attempt(partial(envelope.for_tail, config, builder, session_id, state["last_trace"], head, "turn", cwd))
             if tail is not None:
@@ -514,7 +531,7 @@ def process(
             named = pending.plain(turn[0][1].get("promptId"))
             if named:
                 sent = [item for item in sent if item != named] + [named]
-            made = attempt(partial(envelope.for_turn, config, builder, session_id, turn, cwd, handed))
+            made = attempt(partial(envelope.for_turn, config, builder, session_id, turn, cwd, handed, cutoff))
             if made is None:
                 # Whatever is added to this turn later must not join the turn before it
                 state["last_trace"] = ""

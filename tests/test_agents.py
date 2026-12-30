@@ -77,6 +77,7 @@ def test_a_finished_subagent_is_sent_as_a_trace_of_its_own_at_its_stop(transcrip
     assert root_span["attributes"] == {
         "gen_ai.agent.name": "Explore",
         "claude_code.agent_id": "a1",
+        "gen_ai.agent.id": "a1",
         "claude_code.parent_tool_call_id": "toolu_agent",
         "claude_code.spawn_depth": 1,
         "claude_code.parent_trace_id": prompt["uuid"],
