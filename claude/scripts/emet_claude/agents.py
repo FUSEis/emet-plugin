@@ -107,8 +107,15 @@ def resumes(entry: Entry) -> bool:
     return entry.get("type") == "user" and is_coordinator and bool(parts) and not any(part.get("type") == "tool_result" for part in parts)
 
 
+def handed_back(entry: Entry) -> bool:
+    """Says whether the entry calls the handback tool, through which a subagent in auto mode delivers its report."""
+    return any(part.get("type") == "tool_use" and part.get("name") == transcript.HANDBACK_TOOL for part in transcript.content_parts(entry))
+
+
 def split_runs(items: Items) -> List[Items]:
-    """Splits a subagent's entries into runs. A run starts at a message that is no tool result, after an answer; a resume adds one."""
+    """Splits a subagent's entries into runs. A run starts at a message that is no tool result, after an answer; a resume adds one.
+
+    A call of the handback tool is the answer, as the text of a closing message is."""
     runs: List[Items] = []
     calling: Set[str] = set()
     answered = True
@@ -119,7 +126,7 @@ def split_runs(items: Items) -> List[Items]:
             named = str(message.get("id") or entry.get("uuid") or "")
             if any(part.get("type") == "tool_use" for part in transcript.content_parts(entry)):
                 calling.add(named)
-            answered = named not in calling
+            answered = named not in calling or handed_back(entry)
         elif (transcript.starts_turn(entry) or resumes(entry)) and (answered or not runs):
             runs.append([])
             answered = False
@@ -130,17 +137,32 @@ def split_runs(items: Items) -> List[Items]:
 
 
 def ends_in_answer(items: Items) -> bool:
-    """Says whether the run's last entry is a reply with no tool call in it."""
+    """Says whether the run ends in an answer: a reply with text and no tool call, or the handback call and its result.
+
+    A reply of thinking alone, or one a tool call is still to follow, is a subagent going on."""
     last = items[-1][1]
+    handbacks = {
+        str(part.get("id"))
+        for _, entry in items
+        if entry.get("type") == "assistant"
+        for part in transcript.content_parts(entry)
+        if part.get("type") == "tool_use" and part.get("name") == transcript.HANDBACK_TOOL
+    }
+    if last.get("type") == "user":
+        results = [part for part in transcript.content_parts(last) if part.get("type") == "tool_result"]
+        return bool(results) and all(str(part.get("tool_use_id")) in handbacks for part in results)
     if last.get("type") != "assistant":
         return False
     named = (last.get("message") or {}).get("id")
-    return not any(
-        part.get("type") == "tool_use"
-        for _, entry in items
-        if entry.get("type") == "assistant" and (entry.get("message") or {}).get("id") == named
-        for part in transcript.content_parts(entry)
-    )
+    reply = [entry for _, entry in items if entry.get("type") == "assistant" and (entry.get("message") or {}).get("id") == named]
+    parts = [part for entry in reply for part in transcript.content_parts(entry)]
+    if any(part.get("type") == "tool_use" and part.get("name") == transcript.HANDBACK_TOOL for part in parts):
+        return True
+    if any(part.get("type") == "tool_use" for part in parts) or any(
+        (entry.get("message") or {}).get("stop_reason") == "tool_use" for entry in reply
+    ):
+        return False
+    return any(part.get("type") == "text" and str(part.get("text") or "").strip() for part in parts)
 
 
 def runs_of(path: Path, meta: Dict[str, Any], items: Items) -> List[Run]:
@@ -166,13 +188,37 @@ def last_text(items: Items) -> str:
     return ""
 
 
-def finish(run: Run, message: str) -> None:
-    """Adds the answer the hook named when the file does not end in it yet: Claude Code writes the file after the hook runs."""
-    # A stop with no message: the last text the subagent wrote itself is its answer
-    message = message or last_text(run.items)
+def handback_report(items: Items) -> str:
+    """Returns the report the subagent delivered in its last handback call of the run, or ""."""
+    for _, entry in reversed(items):
+        for part in reversed(transcript.content_parts(entry) if entry.get("type") == "assistant" else []):
+            report = part.get("input", {}).get("message") if isinstance(part.get("input"), dict) else None
+            if (
+                part.get("type") == "tool_use"
+                and part.get("name") == transcript.HANDBACK_TOOL
+                and isinstance(report, str)
+                and report.strip()
+            ):
+                return report.strip()
+    return ""
+
+
+def finish(run: Run, message: str, before: Optional[Run] = None) -> bool:
+    """Adds the answer the hook named when the file does not end in it yet: Claude Code writes the file after the hook runs.
+
+    Returns True when the hook was left unused because it is the answer of the run before, which before is."""
+    report = handback_report(run.items)
+    # A stop with no message: the report the subagent handed back, or the last text it wrote itself, is its answer
+    message = message or report or last_text(run.items)
+    if not message:
+        return False
+    # A run that has written nothing yet is not what the hook is about: it names the answer of the run before
+    unanswered = before is not None and not any(entry.get("type") == "assistant" for _, entry in run.items)
+    if before is not None and unanswered and message.strip() in (handback_report(before.items), last_text(before.items)):
+        return True
     # The file can end in an earlier answer while the hook names a newer one: the hook's wins
-    if not message or (ends_in_answer(run.items) and message.strip() == last_text(run.items)):
-        return
+    if ends_in_answer(run.items) and message.strip() in (report, last_text(run.items)):
+        return False
     last_offset, last = run.items[-1]
     entry: Entry = {
         "type": "assistant",
@@ -182,6 +228,7 @@ def finish(run: Run, message: str) -> None:
     }
     run.items.append((last_offset, entry))
     run.complete = True
+    return False
 
 
 def parent_trace_id(session: Path, meta: Dict[str, Any], turns: List[Items]) -> str:

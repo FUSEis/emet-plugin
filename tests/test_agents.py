@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from emet_claude import agents, checks, commands, pending, sessions, storage, transport, watch
-from helpers import Transcript, links
+from helpers import FILE_TIME, Clock, Transcript, links
 
 
 def hook(transcript, environ, path, agent_id, message="", **fields):
@@ -192,7 +192,8 @@ def test_the_parent_turn_keeps_its_inline_subagent_span(transcript, environ, eme
     sweep(transcript, environ)
     turn = next(env for env in emet.envelopes if not env["trace_id"].startswith("agent-"))
     ids = {span["span_id"] for span in turn["spans"]}
-    assert {"agent.a1", "model.msg_a1_answer", "tool.toolu_agent"} <= ids
+    # The run's own trace carries its model call
+    assert {"agent.a1", "tool.toolu_agent"} <= ids and "model.msg_a1_answer" not in ids
     assert [span["span_id"] for span in finals(turn["spans"])] == ["model.msg_2"]
 
 
@@ -681,3 +682,266 @@ def test_a_session_end_sends_every_finished_run_and_other_hooks_at_most_the_cap(
         transcript.finished_subagent(f"a{number}", "toolu_agent", answer=f"answer {number}")
     commands.run_worker("session-end", json.dumps(transcript.hook_input()).encode(), environ)
     assert len(agent_traces(emet)) == 9
+
+
+def nested_session(transcript, environ):
+    """A turn that launched a subagent, which called a tool and launched one of its own. Every file is finished."""
+    transcript.prompt("research it")
+    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
+    outer = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(outer, "dig")
+    transcript.tool_use("msg_o1", "toolu_o1", "Grep", {"pattern": "x"}, path=outer, isSidechain=True)
+    transcript.tool_result("toolu_o1", "found x", path=outer, isSidechain=True)
+    transcript.tool_use("msg_o2", "toolu_inner", "Agent", {"prompt": "echo"}, path=outer, isSidechain=True)
+    inner = transcript.subagent("a2", "toolu_inner", spawnDepth=2, parentAgentId="a1")
+    transcript.agent_prompt(inner, "echo")
+    transcript.tool_use("msg_i1", "toolu_i1", "Read", {"file": "y"}, path=inner, isSidechain=True)
+    transcript.tool_result("toolu_i1", "y text", path=inner, isSidechain=True)
+    transcript.text("msg_a2_answer", "nested answer", path=inner, isSidechain=True)
+    transcript.tool_result("toolu_inner", "nested answer", path=outer, isSidechain=True)
+    transcript.text("msg_o3", "The helper said: nested answer", path=outer, isSidechain=True)
+    return outer, inner
+
+
+def finish_nested_session(transcript, environ, outer, inner):
+    hook(transcript, environ, inner, "a2", "nested answer")
+    hook(transcript, environ, outer, "a1", "The helper said: nested answer")
+    transcript.tool_result("toolu_agent", "The helper said: nested answer")
+    transcript.text("msg_2", "The agent found it.")
+    sweep(transcript, environ)
+
+
+def turn_trace(emet):
+    return next(env for env in emet.envelopes if not env["trace_id"].startswith("agent-"))
+
+
+def test_the_model_calls_of_a_subagent_are_in_the_trace_of_its_run_and_not_in_the_turn(transcript, environ, emet):
+    outer, inner = nested_session(transcript, environ)
+    finish_nested_session(transcript, environ, outer, inner)
+    turn = turn_trace(emet)
+    ids = {span["span_id"] for span in turn["spans"]}
+    # The report is checked against the tool spans, which stay, nested ones too
+    assert {"agent.a1", "agent.a2", "tool.toolu_o1", "tool.toolu_i1", "tool.toolu_inner", "model.msg_2"} <= ids
+    assert not [
+        span for span in turn["spans"] if span["kind"] == "model" and span["span_id"] != "model.msg_1" and span["span_id"] != "model.msg_2"
+    ]
+    # No span is left under a parent that is not sent
+    assert [span["span_id"] for span in turn["spans"] if span.get("parent_span_id") not in ids | {None}] == []
+    # Every model call is sent once in all, with its usage
+    models = [span["response_id"] for span in spans_of(emet.envelopes) if span["kind"] == "model"]
+    assert sorted(models) == sorted(set(models))
+    assert {"msg_o1", "msg_o2", "msg_o3", "msg_i1", "msg_a2_answer"} <= set(models)
+    assert len(agent_traces(emet)) == 2
+
+
+def test_the_turn_keeps_the_model_calls_of_a_subagent_in_metadata_mode_where_no_run_is_sent(transcript, environ, emet):
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    outer, inner = nested_session(transcript, environ)
+    finish_nested_session(transcript, environ, outer, inner)
+    (turn,) = emet.envelopes
+    assert {"model.msg_o1", "model.msg_o2", "model.msg_o3", "model.msg_i1", "model.msg_a2_answer"} <= {
+        span["span_id"] for span in turn["spans"]
+    }
+
+
+def test_the_turn_keeps_the_model_calls_of_a_run_that_started_before_the_cutoff_and_leaves_out_a_later_one(
+    transcript, environ, emet, clock
+):
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    transcript.prompt("research it")
+    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer")
+    clock.now = start_of(transcript)
+    # A hook that fires while the turn is still going sends no turn
+    commands.process(transcript.hook_input(), environ, wait=0, turn_ended=False)
+    # Changed out of metadata mode: the run before is never sent, the one after is
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "sanitized"
+    clock.now = start_of(transcript)
+    commands.process(transcript.hook_input(), environ, wait=0, turn_ended=False)
+    transcript.agent_prompt(path, "again", isMeta=True, origin={"kind": "coordinator"})
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True)
+    clock.now = start_of(transcript) + 1
+    hook(transcript, environ, path, "a1", "second answer")
+    transcript.tool_result("toolu_agent", "second answer")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    ids = {span["span_id"] for span in turn_trace(emet)["spans"]}
+    assert "model.msg_a1_answer" in ids and "model.msg_again" not in ids
+    models = [span["response_id"] for span in spans_of(emet.envelopes) if span["kind"] == "model"]
+    assert sorted(models) == sorted(set(models)) and {"msg_a1_answer", "msg_again"} <= set(models)
+    assert len(agent_traces(emet)) == 1
+
+
+def test_the_turn_keeps_the_model_calls_of_a_subagent_whose_id_the_sender_refuses(transcript, environ, emet):
+    long_id = "a" * (agents.AGENT_ID_MAX + 1)
+    transcript.prompt("research it")
+    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
+    transcript.finished_subagent(long_id, "toolu_agent", answer="found it")
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+    assert f"model.msg_{long_id}_answer" in {span["span_id"] for span in turn_trace(emet)["spans"]}
+
+
+def test_the_turn_keeps_the_model_calls_of_a_subagent_whose_meta_file_the_sender_refuses(transcript, environ, emet):
+    transcript.prompt("research it")
+    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="found it")
+    path.with_name("agent-a1.meta.json").write_text(json.dumps({"toolUseId": "toolu_agent", "pad": "x" * agents.MAX_META_BYTES}))
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+    assert "model.msg_a1_answer" in {span["span_id"] for span in turn_trace(emet)["spans"]}
+
+
+def test_the_files_a_transcript_writes_have_a_time_that_does_not_depend_on_the_day_the_test_runs(transcript):
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.text("msg_s1", "found it", path=path, isSidechain=True)
+    assert path.stat().st_mtime == FILE_TIME
+    # Quiet by the fake clock, and not newer than anything a test sets the clock to
+    assert Clock().now - FILE_TIME > agents.SETTLE_S
+
+
+def test_a_file_is_quiet_once_it_has_been_still_for_the_settle_time(transcript, environ, emet, clock):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent")
+    os.utime(path, (clock.now - agents.SETTLE_S + 1, clock.now - agents.SETTLE_S + 1))
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+    os.utime(path, (clock.now - agents.SETTLE_S, clock.now - agents.SETTLE_S))
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 1
+
+
+def test_a_run_that_ends_in_a_handback_is_finished_for_the_sweep(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.text("msg_s1", "Let me look.", path=path, isSidechain=True)
+    transcript.handback(path, "The config is in settings.py", closing=None)
+    sweep(transcript, environ)
+    (sent,) = agent_traces(emet)
+    assert final_text(finals(sent["spans"])[0]) == "The config is in settings.py"
+
+
+def test_a_stop_with_no_message_after_a_handback_sends_the_report_handed_back(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.handback(path, "The config is in settings.py", closing="Delivered.")
+    hook(transcript, environ, path, "a1", "")
+    (final,) = finals(spans_of(emet.envelopes))
+    assert final_text(final) == "The config is in settings.py"
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 1
+
+
+def test_a_resume_after_a_handback_with_no_closing_word_is_a_second_run(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.handback(path, "first report", message_id="msg_h1", closing=None)
+    transcript.agent_prompt(path, "check again", isMeta=True, origin={"kind": "coordinator"})
+    transcript.handback(path, "second report", message_id="msg_h2", closing=None)
+    sweep(transcript, environ)
+    first, second = agent_traces(emet)
+    assert [final_text(finals(env["spans"])[0]) for env in (first, second)] == ["first report", "second report"]
+
+
+def test_the_hook_of_one_run_does_not_give_its_answer_to_the_run_that_has_only_just_started(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="ANSWER 1")
+    transcript.agent_prompt(path, "check again", isMeta=True, origin={"kind": "coordinator"})
+    hook(transcript, environ, path, "a1", "ANSWER 1")
+    (first,) = agent_traces(emet)
+    assert final_text(finals(first["spans"])[0]) == "ANSWER 1"
+    assert "subagent stopped with no answer" not in log(environ)
+    # The second run waits for its own hook
+    transcript.text("msg_again", "ANSWER 2", path=path, isSidechain=True)
+    hook(transcript, environ, path, "a1", "ANSWER 2")
+    assert [final_text(finals(env["spans"])[0]) for env in agent_traces(emet)] == ["ANSWER 1", "ANSWER 2"]
+
+
+def test_a_run_that_ends_in_thinking_is_not_taken_for_finished(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.assistant("msg_s1", [{"type": "thinking", "thinking": "hm"}], path=path, isSidechain=True)
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+
+
+def test_a_run_that_ends_in_a_sentence_before_a_call_is_not_taken_for_finished(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.assistant("msg_s1", [{"type": "text", "text": "Let me look."}], stop_reason="tool_use", path=path, isSidechain=True)
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+
+
+@pytest.mark.parametrize("finished", [False, None, 0])
+def test_where_claude_code_writes_the_finished_field_a_run_is_swept_only_once_it_says_true(transcript, environ, emet, finished):
+    launching_turn(transcript)
+    transcript.finished_subagent("a1", "toolu_agent", finished=finished)
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+
+
+def test_a_run_whose_meta_says_it_finished_is_swept(transcript, environ, emet):
+    launching_turn(transcript)
+    transcript.finished_subagent("a1", "toolu_agent", finished=True)
+    sweep(transcript, environ)
+    assert len(agent_traces(emet)) == 1
+
+
+def test_a_file_still_being_written_is_not_read_by_a_hook_that_is_not_its_own_except_at_the_end_of_the_session(
+    transcript, environ, emet, clock, monkeypatch
+):
+    launching_turn(transcript)
+    going = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(going, "dig")
+    transcript.tool_use("msg_s1", "toolu_s1", "Grep", {"pattern": "x"}, path=going, isSidechain=True)
+    os.utime(going, (clock.now, clock.now))
+    transcript.finished_subagent("a2", "toolu_agent", answer="done")
+    read = []
+    real = commands.transcript.read_subagent
+    monkeypatch.setattr(commands.transcript, "read_subagent", lambda session, path: read.append(path.name) or real(session, path))
+    sweep(transcript, environ)
+    assert read == ["agent-a2.jsonl"]
+    read.clear()
+    commands.run_worker("session-end", json.dumps(transcript.hook_input()).encode(), environ)
+    assert "agent-a1.jsonl" in read
+
+
+def test_a_subagent_file_that_cannot_be_parsed_costs_that_subagent_and_not_the_turn_or_the_others(transcript, environ, emet):
+    transcript.prompt("research it")
+    transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
+    bad = transcript.subagent("a0", "toolu_orphan")
+    transcript.agent_prompt(bad, "dig")
+    # A message that is not an object
+    transcript.write({"type": "assistant", "isSidechain": True, "message": "text"}, bad)
+    transcript.finished_subagent("a1", "toolu_agent", answer="found it")
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    assert [env["trace_id"][:9] for env in agent_traces(emet)] == ["agent-a1-"]
+    assert len(emet.envelopes) == 2
+    assert "subagent skipped AttributeError, a0" in log(environ)
+    assert state(environ)["offset"] > 0
+    sweep(transcript, environ)
+    assert len(emet.envelopes) == 2
+
+
+def test_a_stop_with_no_message_prefers_the_report_handed_back_to_the_last_text(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    transcript.handback(path, "The config is in settings.py", closing="Let me double check.")
+    transcript.tool_use("msg_s9", "toolu_s9", "Grep", {"pattern": "x"}, path=path, isSidechain=True)
+    hook(transcript, environ, path, "a1", "")
+    sent = {span["span_id"]: span for span in spans_of(emet.envelopes)}
+    assert sent["model.final-a1"]["payload"]["output_messages"][0]["parts"][0]["content"] == "The config is in settings.py"

@@ -300,23 +300,29 @@ def send_agents(
             continue
         size = info.st_size
         quiet = pause.clock() - info.st_mtime >= agents.SETTLE_S
-        # Nothing in a file untouched since the cutoff ended after it
-        if not hook and (record.get("size") == size or info.st_mtime <= cutoff):
+        # Nothing in a file untouched since the cutoff ended after it. A file still being written is read when it is quiet,
+        # or by the hook that names it; at the end of the session it is read anyway
+        if not hook and (record.get("size") == size or info.st_mtime <= cutoff or (not quiet and not drain)):
             continue
         try:
-            read = transcript.read_subagent(session, file, 0)
+            read = transcript.read_subagent(session, file)
         # A subagent file that cannot be read costs that subagent, not the session
         except OSError:
             read = None
         if read is None:
-            storage.log(root, "subagent skipped, its file cannot be read or is a link")
+            storage.log(root, f"subagent skipped, its file cannot be read or is a link, {agent_id}")
             continue
         items, end = read
         if not items:
             continue
-        runs = agents.runs_of(file, meta, items)
-        if hook:
-            agents.finish(runs[-1], message or "")
+        stale = False
+        try:
+            runs = agents.runs_of(file, meta, items)
+            if hook:
+                stale = agents.finish(runs[-1], message or "", runs[-2] if len(runs) > 1 else None)
+        except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
+            storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
+            continue
         keys: List[str] = []
         ended = 0.0
         going = False
@@ -329,9 +335,11 @@ def send_agents(
             if run.key in had or (done and run.ended < done) or (cutoff and run.started <= cutoff):
                 continue
             last = run is runs[-1]
-            if not run.complete and hook and last:
-                storage.log(root, "subagent stopped with no answer, nothing sent")
-            if not run.complete or (last and not hook and (not quiet or meta.get("finished") is False)):
+            if not run.complete and hook and last and not stale:
+                storage.log(root, f"subagent stopped with no answer, nothing sent, {agent_id}")
+            # Where Claude Code writes the field, a run is over only once it says so
+            unfinished = "finished" in meta and meta["finished"] is not True
+            if not run.complete or (last and not hook and (not quiet or unfinished)):
                 going = True
                 continue
             if not loaded:
@@ -341,12 +349,12 @@ def send_agents(
             try:
                 envelopes = envelope.for_agent(config, builder, session_id, run, cwd, agents.parent_trace_id(session, meta, turns))
             except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
-                storage.log(root, f"subagent skipped {type(error).__name__}")
+                storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
             else:
                 try:
                     sender.send(envelopes)
                 except Exception as error:  # noqa: BLE001 - a run lost to a failed send is tried again by a later run
-                    storage.log(root, f"subagent send failed {type(error).__name__}")
+                    storage.log(root, f"subagent send failed {type(error).__name__}, {agent_id}")
                     failed = True
                     break
             keys.append(run.key)
@@ -415,7 +423,14 @@ def process(
             update_status(root, config, sender.accepted, **last_error(sender))
             return
         migrate(state)
-        builder = Builder(path, Capture(config.capture_mode, secrets=(config.emet_key,)))
+        was_metadata = state.get("capture_mode") == "metadata"
+        state["capture_mode"] = config.capture_mode
+        if config.capture_mode == "metadata" or was_metadata:
+            # Nothing written in metadata mode, or before the change out of it, is sent later
+            state["agents_from"] = pause.clock()
+        # The runs sent as traces of their own carry their model calls, which a turn then leaves out
+        run_traces_from = None if config.capture_mode == "metadata" else number(state.get("agents_from"))
+        builder = Builder(path, Capture(config.capture_mode, secrets=(config.emet_key,)), run_traces_from)
         skipped: List[str] = []
 
         def attempt(build: Callable[[], Made]) -> Optional[Made]:
@@ -471,15 +486,10 @@ def process(
                 # Whatever is added to this turn later must not join the turn before it
                 state["last_trace"] = ""
                 continue
-            trace_id, envelopes, _ = made
+            trace_id, envelopes = made
             sender.send(envelopes)
             state["last_trace"] = trace_id
 
-        was_metadata = state.get("capture_mode") == "metadata"
-        state["capture_mode"] = config.capture_mode
-        if config.capture_mode == "metadata" or was_metadata:
-            # Nothing written in metadata mode, or before the change out of it, is sent later
-            state["agents_from"] = pause.clock()
         if config.capture_mode != "metadata":
             files = agent_files(root, path, hook_input, agent_hook)
             send_agents(root, config, builder, sender, state, path, session_id, cwd, files, drain)

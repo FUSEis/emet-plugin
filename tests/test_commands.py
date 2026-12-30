@@ -1403,7 +1403,7 @@ def test_a_file_outside_the_subagents_folder_is_refused_once_it_is_open(transcri
     outside = tmp_path / "agent-s1.jsonl"
     outside.write_text("", encoding="utf-8")
     assert commands.transcript.open_subagent_file(transcript.path, outside) is None
-    assert commands.transcript.read_subagent(transcript.path, outside, 0) is None
+    assert commands.transcript.read_subagent(transcript.path, outside) is None
 
 
 def test_a_subagent_file_with_a_second_name_is_not_sent_with_its_turn(transcript, environ, emet, tmp_path):
@@ -1437,7 +1437,7 @@ def test_a_subagent_file_and_a_private_file_are_opened_for_reading_with_the_flag
         return real_open(path, flags, *rest)
 
     monkeypatch.setattr(os, "open", spy)
-    assert commands.transcript.read_subagent(transcript.path, agent_path, 0) == ([], 0)
+    assert commands.transcript.read_subagent(transcript.path, agent_path) == ([], 0)
     assert storage.read_json(tmp_path / "state.json", None) == {}
     assert [name for name, _ in opened] == [agent_path.name, "state.json"]
     assert all(flags & os.O_NOFOLLOW and flags & os.O_NONBLOCK for _, flags in opened)

@@ -23,6 +23,11 @@ links = pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on 
 pipes = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="the platform has no named pipes")
 
 
+# The modification time of every file a Transcript writes: a fixed time before the fake clock, so what a test finds quiet
+# or older than a cutoff never depends on the day it runs
+FILE_TIME = 1_790_000_000.0
+
+
 class Transcript:
     """Writes transcript entries in the shape Claude Code uses, one JSON object per line."""
 
@@ -47,8 +52,10 @@ class Transcript:
         entry.setdefault("gitBranch", "main")
         entry.setdefault("version", "2.1.294")
         self.last_uuid = entry["uuid"]
-        with open(path or self.path, "a", encoding="utf-8", newline="\n") as handle:
+        target = path or self.path
+        with open(target, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(entry) + "\n")
+        os.utime(target, (FILE_TIME, FILE_TIME))
         return entry
 
     def prompt(self, text: str, source: Optional[str] = "typed", **extra: Any) -> Dict[str, Any]:
@@ -163,6 +170,7 @@ class Transcript:
         )
         path = folder / f"agent-{agent_id}.jsonl"
         path.write_text("")
+        os.utime(path, (FILE_TIME, FILE_TIME))
         return path
 
     def agent_prompt(self, path: Path, text: str, **extra: Any) -> Dict[str, Any]:

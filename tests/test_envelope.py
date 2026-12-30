@@ -50,7 +50,7 @@ def simple_turn(transcript):
 def test_one_turn_becomes_one_trace(transcript):
     prompt = simple_turn(transcript)
     (result,) = build(transcript)
-    trace_id, envelopes, _ = result
+    trace_id, envelopes = result
     assert trace_id == prompt["uuid"]
     assert len(envelopes) == 1
     env = envelopes[0]
@@ -182,7 +182,7 @@ def test_full_mode_sends_content_as_is(transcript):
 
 def test_metadata_mode_sends_no_content(transcript):
     simple_turn(transcript)
-    _, envelopes, _ = build(transcript, "metadata")[0]
+    _, envelopes = build(transcript, "metadata")[0]
     env = envelopes[0]
     assert "conversation_title" not in env
     for span in env["spans"]:
@@ -241,7 +241,7 @@ def test_a_cut_saved_output_marks_the_tool_span_truncated(transcript, monkeypatc
 def test_lone_surrogates_do_not_abort_a_turn(transcript):
     transcript.prompt("odd \ud800 text")
     transcript.text("msg_1", "ok")
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     json.dumps(envelopes, ensure_ascii=False).encode("utf-8")
 
 
@@ -270,7 +270,7 @@ def test_subagent_spans_nest_under_the_launching_call(transcript):
     transcript.text("msg_s2", "It is in settings.py", path=agent_path, isSidechain=True)
     transcript.tool_result("toolu_agent", "It is in settings.py")
     transcript.text("msg_2", "The config is in settings.py.")
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     spans = [span for env in envelopes for span in env["spans"]]
     (agent,) = by_kind(spans, "agent")
     assert agent["span_id"] == "agent.a1" and agent["parent_span_id"] == "tool.toolu_agent"
@@ -291,7 +291,7 @@ def test_large_turns_split_into_batches_and_only_the_last_ends(transcript, monke
         transcript.tool_use(f"msg_{index}", f"toolu_{index}", "Read", {"file_path": f"{index}.py"})
         transcript.tool_result(f"toolu_{index}", "x")
     transcript.text("msg_end", "read 4 files")
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     assert len(envelopes) > 1
     assert [env["end"] for env in envelopes] == [False] * (len(envelopes) - 1) + [True]
     assert all(len(env["spans"]) <= 3 for env in envelopes)
@@ -320,7 +320,7 @@ def test_span_ids_fit_emet_limits(transcript):
 def test_title_comes_only_from_a_person(transcript):
     transcript.prompt("<task-notification>agent finished</task-notification>", source="system")
     transcript.text("msg_1", "The agent finished.")
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     assert "conversation_title" not in envelopes[0]
     assert envelopes[0]["spans"][0]["attributes"]["claude_code.prompt_source"] == "system"
 
@@ -329,7 +329,7 @@ def test_title_comes_only_from_a_person(transcript):
 def test_no_nul_characters_leave(transcript, mode):
     transcript.prompt("nul \x00 here")
     transcript.text("msg_1", "ok \x00")
-    _, envelopes, _ = build(transcript, mode)[0]
+    _, envelopes = build(transcript, mode)[0]
     assert "\\u0000" not in json.dumps(envelopes)
 
 
@@ -352,7 +352,7 @@ def test_the_turn_after_a_wake_is_sent_and_says_which_hook_started_it(transcript
 @pytest.mark.parametrize("mode", ["sanitized", "full"])
 def test_the_report_text_is_not_sent_back_as_the_user_message(transcript, mode):
     wake_turn(transcript)
-    _, envelopes, _ = build(transcript, mode)[0]
+    _, envelopes = build(transcript, mode)[0]
     (model,) = by_kind(envelopes[0]["spans"], "model")
     assert model["payload"]["input_messages"] == [{"role": "user", "parts": [{"type": "text", "content": envelope.WAKE_PROMPT}]}]
     # The prompt was left out, and Emet is told so
@@ -364,7 +364,7 @@ def test_the_report_text_is_not_sent_back_as_the_user_message(transcript, mode):
 
 def test_in_metadata_mode_the_turn_after_a_wake_carries_no_text_at_all(transcript):
     wake_turn(transcript)
-    _, envelopes, _ = build(transcript, "metadata")[0]
+    _, envelopes = build(transcript, "metadata")[0]
     assert all(not span.get("payload") for span in envelopes[0]["spans"])
     assert "No person wrote" not in json.dumps(envelopes) and "Emet disputes" not in json.dumps(envelopes)
     assert envelopes[0]["spans"][0]["attributes"][STARTED_BY] == "report_wake"
@@ -373,7 +373,7 @@ def test_in_metadata_mode_the_turn_after_a_wake_carries_no_text_at_all(transcrip
 @pytest.mark.parametrize("fields", [{}, {"promptSource": None}])
 def test_a_title_is_never_taken_from_the_turn_after_a_wake(transcript, fields):
     wake_turn(transcript, **fields)
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     assert "conversation_title" not in envelopes[0]
 
 
@@ -381,7 +381,7 @@ def test_another_task_notification_is_sent_as_before(transcript):
     text = "<task-notification><summary>Background command finished</summary></task-notification>"
     transcript.notice(text)
     transcript.text("msg_1", "The build passed.")
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     assert envelopes[0]["spans"][0]["attributes"] == {"claude_code.prompt_source": "system"}
     (model,) = by_kind(envelopes[0]["spans"], "model")
     assert model["payload"]["input_messages"][0]["parts"][0]["content"] == text
@@ -399,13 +399,13 @@ def test_the_prompt_of_a_turn_a_meta_entry_starts_is_sent_by_the_capture_mode_an
         "full": (f"check the deploy with {token} and [REDACTED:emet_key]", 1),
     }
     for mode, (text, redactions) in expected.items():
-        ((trace_id, envelopes, _),) = build(transcript, mode)
+        ((trace_id, envelopes),) = build(transcript, mode)
         assert trace_id == fired["uuid"] and "conversation_title" not in envelopes[0]
         assert envelopes[0]["spans"][0]["attributes"] == {"claude_code.prompt_source": "system", "emet.redactions": redactions}
         (model,) = by_kind(envelopes[0]["spans"], "model")
         assert model["payload"]["input_messages"] == [{"role": "user", "parts": [{"type": "text", "content": text}]}]
         assert CONFIG.emet_key not in json.dumps(envelopes)
-    ((_, envelopes, _),) = build(transcript, "metadata")
+    ((_, envelopes),) = build(transcript, "metadata")
     assert all(not span.get("payload") for span in envelopes[0]["spans"])
     assert "check the deploy" not in json.dumps(envelopes) and "conversation_title" not in envelopes[0]
 
@@ -413,7 +413,7 @@ def test_the_prompt_of_a_turn_a_meta_entry_starts_is_sent_by_the_capture_mode_an
 def test_a_person_who_pastes_the_wake_gets_an_ordinary_turn(transcript):
     transcript.prompt(f"Explain this.\n{WAKE}", turnOrigin="human")
     transcript.text("msg_1", "It lists one disputed claim.")
-    _, envelopes, _ = build(transcript)[0]
+    _, envelopes = build(transcript)[0]
     assert envelopes[0]["conversation_title"] == "Explain this."
     assert envelopes[0]["spans"][0]["attributes"] == {"claude_code.prompt_source": "typed"}
     (model,) = by_kind(envelopes[0]["spans"], "model")
@@ -440,7 +440,7 @@ def test_only_the_root_span_of_an_envelope_names_the_hook_that_started_its_turn(
 
 def test_a_notice_with_the_wake_text_that_follows_no_recorded_wake_is_sent_as_an_ordinary_turn(transcript):
     wake_turn(transcript)
-    _, envelopes, _ = build(transcript, handed=())[0]
+    _, envelopes = build(transcript, handed=())[0]
     assert envelopes[0]["spans"][0]["attributes"] == {"claude_code.prompt_source": "system"}
     assert envelope.started_by(envelopes[0]) == ""
     (model,) = by_kind(envelopes[0]["spans"], "model")

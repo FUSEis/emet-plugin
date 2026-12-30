@@ -158,8 +158,8 @@ def for_turn(
     turn: List[Tuple[int, transcript.Entry]],
     cwd: str,
     handed: Sequence[float] = (),
-) -> Tuple[str, List[Dict[str, Any]], Built]:
-    """Returns the trace id, envelopes and built spans (for the subagents to track) of one turn.
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Returns the trace id and the envelopes of one turn.
 
     handed holds the times the poller handed a report to Claude in this session, which a turn a wake started must follow.
     Raises timestamps.Unreadable for a turn with no time that can be read."""
@@ -202,7 +202,7 @@ def for_turn(
     # Kept on this machine only: the turn is sent as any other, and its report is never read
     if not woken and transcript.own_command(first):
         local[pending.STARTED_BY] = pending.OWN_COMMAND
-    return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local), built
+    return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local)
 
 
 def for_tail(

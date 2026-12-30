@@ -265,6 +265,8 @@ def test_a_subagent_with_no_times_takes_the_time_of_the_call_that_launched_it(tr
 
 
 def test_a_subagent_whose_first_entry_has_no_time_starts_with_the_call_that_launched_it(transcript, environ, emet):
+    # Metadata mode sends no run of its own, so the turn holds the model calls
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
     transcript.prompt("research it")
     call = transcript.tool_use("msg_1", "toolu_agent", "Agent", {"prompt": "dig"})
     path = transcript.subagent("s1", "toolu_agent")
