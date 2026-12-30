@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import VERSION, content, pending, timestamps, transcript
+from . import VERSION, agents, content, pending, spans, timestamps, transcript
 from .config import Config
 from .spans import Builder, Built
 
@@ -101,6 +101,12 @@ def turn_identity(envelope: Dict[str, Any]) -> Tuple[str, str, str]:
     return pending.plain(named.get("prompt_id")), timestamps.text(ended) if ended else "", origin
 
 
+def agent_of(envelope: Dict[str, Any]) -> str:
+    """Returns the id of the subagent an envelope was built for, or "" for a turn. Read back from a queued file, so checked again."""
+    local = envelope.get(LOCAL)
+    return pending.plain(local.get(pending.AGENT)) if isinstance(local, dict) else ""
+
+
 def sendable(envelope: Dict[str, Any]) -> Dict[str, Any]:
     """Returns the envelope as Emet is sent it, without what the plugin keeps for its own files."""
     return {key: value for key, value in envelope.items() if key != LOCAL}
@@ -152,8 +158,8 @@ def for_turn(
     turn: List[Tuple[int, transcript.Entry]],
     cwd: str,
     handed: Sequence[float] = (),
-) -> Tuple[str, List[Dict[str, Any]], Built]:
-    """Returns the trace id, envelopes and built spans (for the subagents to track) of one turn.
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Returns the trace id and the envelopes of one turn.
 
     handed holds the times the poller handed a report to Claude in this session, which a turn a wake started must follow.
     Raises timestamps.Unreadable for a turn with no time that can be read."""
@@ -161,9 +167,7 @@ def for_turn(
     times = timestamps.of(entry for _, entry in turn)
     if not times:
         raise timestamps.Unreadable("no readable time")
-    uuid = first.get("uuid")
-    # Without an id every such turn of a session would land on one trace; the place in the file never changes
-    trace_id = uuid if isinstance(uuid, str) and uuid else f"turn-at-{turn[0][0]}"
+    trace_id = transcript.turn_trace_id(turn)
     capture = builder.capture
     text = transcript.prompt_text(first)
     woken = transcript.started_by_wake(first, handed)
@@ -198,7 +202,7 @@ def for_turn(
     # Kept on this machine only: the turn is sent as any other, and its report is never read
     if not woken and transcript.own_command(first):
         local[pending.STARTED_BY] = pending.OWN_COMMAND
-    return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local), built
+    return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local)
 
 
 def for_tail(
@@ -216,3 +220,52 @@ def for_tail(
     if not built.spans:
         return [], built
     return wrap(config, session_id, trace_id, built.spans, resource(config, items[0][1], cwd)), built
+
+
+def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run, cwd: str, parent_trace_id: str) -> List[Dict[str, Any]]:
+    """Returns the envelopes of one run of a subagent, built from the subagent's own file.
+
+    The run's answer is the final output. Subagents it launched are traces of their own, not spans of this one.
+    Raises timestamps.Unreadable for a run with no time that can be read."""
+    first = run.items[0][1]
+    times = timestamps.of(entry for _, entry in run.items)
+    if not times:
+        raise timestamps.Unreadable("no readable time")
+    items = run.items
+    opening = None
+    if first.get("type") == "user":
+        opening = builder.message("user", transcript.text_of(first), transcript.has_binary(first))
+        items = items[1:]
+    root_id = f"agent.{run.agent_id}"[: spans.SPAN_ID_MAX]
+    built = Built()
+    builder.thread(
+        items, root_id, opening, built, main=True, since=timestamps.parse(first.get("timestamp")) or times[0], handback=True, nest=False
+    )
+    kind = agents.kind(run.meta.get("agentType"))
+    attributes: Dict[str, Any] = {"claude_code.agent_id": run.agent_id}
+    if pending.plain(run.meta.get("toolUseId")):
+        attributes["claude_code.parent_tool_call_id"] = run.meta["toolUseId"]
+    if kind:
+        attributes["gen_ai.agent.name"] = kind
+    depth = run.meta.get("spawnDepth")
+    if type(depth) is int:
+        attributes["claude_code.spawn_depth"] = depth
+    if parent_trace_id:
+        attributes["claude_code.parent_trace_id"] = parent_trace_id
+    if agents.agent_id(run.meta.get("parentAgentId")):
+        attributes["claude_code.parent_agent_id"] = run.meta["parentAgentId"]
+    if opening and opening[2]:
+        attributes["emet.redactions"] = opening[2]
+    root: Dict[str, Any] = {
+        "span_id": root_id,
+        "name": f"invoke_agent {kind or 'subagent'}",
+        "kind": "agent",
+        "started_at": timestamps.text(min(times)),
+        "ended_at": timestamps.text(max(times)),
+        "attributes": attributes,
+    }
+    # Same conversation as the session, and no title: the person's own prompts name it
+    envelopes = wrap(
+        config, session_id, run.trace_id, [root, *built.spans], resource(config, first, cwd), "", {pending.AGENT: run.agent_id}
+    )
+    return envelopes

@@ -13,14 +13,17 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import urlencode
 
-from . import VERSION, checks, envelope, pause, pending, storage, transcript, transport
+from . import VERSION, agents, checks, envelope, pause, pending, storage, transcript, transport
 from .config import FROM_CLAUDE_ACCOUNT, Config, load
 from .spans import Builder, Capture
 
 # Claude Code writes the transcript asynchronously; give it a moment to flush the turn that just ended
 FLUSH_WAIT_S = 1.0
-# Subagent transcripts followed per session, newest kept
+# Subagents remembered per session as sent, newest kept, and the runs remembered of each
 MAX_TRACKED_AGENTS = 200
+MAX_TRACKED_RUNS = 20
+# Runs of earlier subagents the sweep sends in one run of a hook
+MAX_SWEPT_RUNS = 50
 # Ids of the turns last sent, kept per session, newest last
 MAX_SENT_TURNS = 100
 HOOK_MODES = ("session-start", "stop", "subagent-stop", "session-end")
@@ -34,8 +37,8 @@ TURN_END_MODES = ("stop", "session-end")
 RECENT_DELIVERIES = 5
 # SessionStart sources where the key cannot have changed since the last check
 SAME_KEY_SOURCES = ("clear", "compact")
-# The format of state/<session>.json. A file that names no version is read as 1
-STATE_VERSION = 1
+# The format of state/<session>.json. A file that names no version is read as 1, which kept a follower for each subagent
+STATE_VERSION = 2
 Made = TypeVar("Made")
 
 
@@ -187,23 +190,210 @@ def forget(state: Dict[str, Any], refused: Collection[str]) -> None:
     """Stops following the traces Emet refused, so nothing is added later to a trace that does not exist."""
     if str(state.get("last_trace") or "") in refused:
         state["last_trace"] = ""
-    agents = state.get("agents")
-    if isinstance(agents, dict):
-        for agent_id in [key for key, agent in agents.items() if isinstance(agent, dict) and str(agent.get("trace_id")) in refused]:
-            del agents[agent_id]
 
 
-def track(state: Dict[str, Any], trace_id: str, built: Any) -> None:
-    agents = state.setdefault("agents", {})
-    for thread in built.agents:
-        agents[thread.agent_id] = {
-            "path": thread.path,
-            "trace_id": trace_id,
-            "parent_span_id": thread.parent_span_id,
-            "offset": thread.offset,
-        }
-    while len(agents) > MAX_TRACKED_AGENTS:
-        agents.pop(next(iter(agents)))
+def migrate(state: Dict[str, Any]) -> None:
+    """Reads a state file of the first version as this one. Its subagent followers are dropped, and the subagents finished by now
+    are not sent again: they were sent with their turn."""
+    if state.get(storage.VERSION_KEY, 1) != 1:
+        return
+    state.pop("agents", None)
+    if "offset" in state:
+        state.setdefault("agents_from", pause.clock())
+
+
+def note_agent(
+    state: Dict[str, Any],
+    agent_id: str,
+    keys: Sequence[str],
+    ended: float,
+    size: Optional[int],
+    spans: Sequence[Tuple[int, int]] = (),
+) -> None:
+    """Records the runs of a subagent as handled, the stretches of its file they came from, and its size when nothing is still going on.
+
+    Oldest subagents are forgotten first. A run that ended before a forgotten one is never swept again."""
+    known = agent_runs(state)
+    saved = known.pop(agent_id, None)
+    earlier = saved if isinstance(saved, dict) else {}
+    if not keys and not earlier:
+        return
+    runs = remembered(earlier)
+    known[agent_id] = {"runs": [*runs, *keys][-MAX_TRACKED_RUNS:], "ended": max(ended, number(earlier.get("ended")))}
+    if size is not None:
+        known[agent_id]["size"] = size
+    stretches = [*sent_stretches(earlier), *spans][-MAX_TRACKED_RUNS:]
+    if stretches:
+        known[agent_id]["sent"] = [list(stretch) for stretch in stretches]
+    while len(known) > MAX_TRACKED_AGENTS:
+        dropped = known.pop(next(iter(known)))
+        # Apart from agents_from: what was sent is not what was never sent
+        state["agents_forgotten"] = max(
+            number(state.get("agents_forgotten")), number(dropped.get("ended") if isinstance(dropped, dict) else 0)
+        )
+
+
+def agent_runs(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Returns the remembered subagents. A value of another shape is dropped, as the state file is no proof of its shape."""
+    known = state.get("agent_runs")
+    if not isinstance(known, dict):
+        known = {}
+        state["agent_runs"] = known
+    return known
+
+
+def sent_stretches(record: Mapping[str, Any]) -> List[Tuple[int, int]]:
+    """Returns the first and last offset in a subagent's file of each run sent as a trace of its own."""
+    found: List[Tuple[int, int]] = []
+    saved = record.get("sent")
+    for item in saved if isinstance(saved, list) else []:
+        if isinstance(item, list) and len(item) == 2 and all(type(value) is int for value in item):
+            found.append((item[0], item[1]))
+    return found
+
+
+def sent_in_agents(state: Mapping[str, Any]) -> Dict[str, List[Tuple[int, int]]]:
+    """Returns, for each subagent, the stretches of its file that were sent as traces of their own."""
+    known = state.get("agent_runs")
+    return {
+        str(name): sent_stretches(record) for name, record in (known.items() if isinstance(known, dict) else []) if isinstance(record, dict)
+    }
+
+
+def remembered(record: Mapping[str, Any]) -> List[str]:
+    """Returns the run keys recorded for one subagent."""
+    saved = record.get("runs")
+    return [item for item in saved if isinstance(item, str)] if isinstance(saved, list) else []
+
+
+def number(value: Any) -> float:
+    """Returns a number from the state file, which is no proof of its shape, or 0."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def agent_files(root: Path, session: Path, hook_input: Mapping[str, Any], agent_hook: bool) -> List[Tuple[Path, Optional[str]]]:
+    """Returns the subagent files to look at and, for the one a SubagentStop named, its last message. That one is first.
+
+    The path the hook names is never trusted: it is used only when it is a file of the session's own subagents folder."""
+    named: Optional[Path] = None
+    message: Optional[str] = None
+    claimed = hook_input.get("agent_transcript_path") if agent_hook else None
+    if agent_hook and isinstance(claimed, str) and claimed:
+        agent_id = agents.agent_id(hook_input.get("agent_id"))
+        candidate = Path(claimed)
+        if agent_id and candidate.name == f"agent-{agent_id}.jsonl" and transcript.own_subagent_file(session, candidate):
+            named = candidate
+            last = hook_input.get("last_assistant_message")
+            message = last if isinstance(last, str) else ""
+        else:
+            storage.log(root, "subagent skipped, its file is outside the session's folder or is a link")
+    others = [path for path in agents.listed(session) if named is None or path.name != named.name]
+    return [*([(named, message)] if named else []), *[(path, None) for path in others]]
+
+
+def send_agents(
+    root: Path,
+    config: Config,
+    builder: Builder,
+    sender: transport.Sender,
+    state: Dict[str, Any],
+    session: Path,
+    session_id: str,
+    cwd: str,
+    files: Sequence[Tuple[Path, Optional[str]]],
+    drain: bool = False,
+) -> None:
+    """Sends each run of a subagent that has finished and was not sent, as a trace of its own.
+
+    A file is read by its own name only after the checks of the session's own folder. Runs the hook named are sent at once;
+    any other run waits until its file has been still for a while, so a subagent that is going on is not taken for a finished one.
+    """
+    if state.get("agent_runs") is not None and not isinstance(state.get("agent_runs"), dict):
+        storage.log(root, "subagent record reset, it was not a mapping")
+    known = agent_runs(state)
+    turns: List[List[Tuple[int, transcript.Entry]]] = []
+    loaded = False
+    swept = 0
+    for file, message in files:
+        meta = agents.meta_of(file)
+        agent_id = agents.agent_id_of(file)
+        found = known.get(agent_id)
+        record: Dict[str, Any] = found if isinstance(found, dict) else {}
+        hook = message is not None
+        # Not a subagent a tool call launched: one Claude Code runs for itself
+        if meta is None or (swept >= MAX_SWEPT_RUNS and not hook and not drain):
+            continue
+        # Read again at each file: remembering a subagent can move it
+        cutoff = max(number(state.get("agents_from")), number(state.get("agents_forgotten")))
+        try:
+            info = file.stat()
+        except OSError:
+            continue
+        size = info.st_size
+        quiet = pause.clock() - info.st_mtime >= agents.SETTLE_S
+        # Nothing in a file untouched since the cutoff ended after it. A file still being written is read when it is quiet,
+        # or by the hook that names it; at the end of the session it is read anyway
+        if not hook and (record.get("size") == size or info.st_mtime <= cutoff or (not quiet and not drain)):
+            continue
+        try:
+            read = transcript.read_subagent(session, file)
+        # A subagent file that cannot be read costs that subagent, not the session
+        except OSError:
+            read = None
+        if read is None:
+            storage.log(root, f"subagent skipped, its file cannot be read or is a link, {agent_id}")
+            continue
+        items, end = read
+        if not items:
+            continue
+        stale = False
+        try:
+            runs = agents.runs_of(file, meta, items)
+            if hook:
+                stale = agents.finish(runs[-1], message or "", runs[-2] if len(runs) > 1 else None)
+        except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
+            storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
+            continue
+        keys: List[str] = []
+        ended = 0.0
+        stretches: List[Tuple[int, int]] = []
+        going = False
+        failed = False
+        done = number(record.get("ended"))
+        had = remembered(record)
+        for run in runs:
+            # A run older than the newest one sent is sent already, even when its key was trimmed.
+            # One that started before the cutoff may hold what a metadata mode kept out
+            if run.key in had or (done and run.ended < done) or (cutoff and run.started <= cutoff):
+                continue
+            last = run is runs[-1]
+            if not run.complete and hook and last and not stale:
+                storage.log(root, f"subagent stopped with no answer, nothing sent, {agent_id}")
+            # Where Claude Code writes the field, a run is over only once it says so
+            unfinished = "finished" in meta and meta["finished"] is not True
+            if not run.complete or (last and not hook and (not quiet or unfinished)):
+                going = True
+                continue
+            if not loaded:
+                loaded = True
+                with contextlib.suppress(OSError):
+                    turns = transcript.split_turns(transcript.read_entries(session, 0)[0])[1]
+            try:
+                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, agents.parent_trace_id(session, meta, turns))
+            except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
+                storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
+            else:
+                try:
+                    sender.send(envelopes)
+                except Exception as error:  # noqa: BLE001 - a run lost to a failed send is tried again by a later run
+                    storage.log(root, f"subagent send failed {type(error).__name__}, {agent_id}")
+                    failed = True
+                    break
+            keys.append(run.key)
+            ended = max(ended, run.ended)
+            stretches.append((run.items[0][0], max(offset for offset, _ in run.items)))
+            swept += 1
+        note_agent(state, agent_id, keys, ended, None if going or failed else end, stretches)
 
 
 def sent_turns(state: Mapping[str, Any]) -> List[str]:
@@ -232,12 +422,16 @@ def process(
     wait: float = FLUSH_WAIT_S,
     turn_ended: bool = True,
     ended_turn: Any = None,
+    agent_hook: bool = False,
+    drain: bool = False,
 ) -> None:
-    """Sends every finished turn and subagent update since the last run of this session.
+    """Sends every finished turn and every finished subagent run since the last run of this session.
 
     turn_ended says the hook fired because the current turn ended (Stop, SessionEnd). Otherwise
     (SubagentStop, SessionStart) the last turn may still be running and is left for a later run.
     ended_turn is Claude Code's id of the turn a Stop ended. A turn started after that one is left for its own Stop.
+    agent_hook says the hook is a SubagentStop, which names the subagent that finished.
+    drain says no later hook follows (SessionEnd): every finished subagent run is sent, not at most MAX_SWEPT_RUNS.
     """
     config = load_with_sign_in(environ)
     root = storage.data_dir(environ)
@@ -261,7 +455,15 @@ def process(
             storage.log(root, "session not sent, its state file is of a version this plugin does not know")
             update_status(root, config, sender.accepted, **last_error(sender))
             return
-        builder = Builder(path, Capture(config.capture_mode, secrets=(config.emet_key,)))
+        migrate(state)
+        was_metadata = state.get("capture_mode") == "metadata"
+        state["capture_mode"] = config.capture_mode
+        if config.capture_mode == "metadata" or was_metadata:
+            # Nothing written in metadata mode, or before the change out of it, is sent later
+            state["agents_from"] = pause.clock()
+        # The runs sent as traces of their own carry their model calls, which a turn then leaves out
+        run_traces_from = None if config.capture_mode == "metadata" else number(state.get("agents_from"))
+        builder = Builder(path, Capture(config.capture_mode, secrets=(config.emet_key,)), run_traces_from, sent_in_agents(state))
         skipped: List[str] = []
 
         def attempt(build: Callable[[], Made]) -> Optional[Made]:
@@ -298,14 +500,12 @@ def process(
         if transcript.copied(head):
             head = []
 
-        known = set((state.get("agents") or {}).keys())
         # The poller's own record of its wakes, which a turn must follow to be taken for one a wake started
         handed = checks.handed_times(root, session_id) if turns else []
         if head and state.get("last_trace"):
             tail = attempt(partial(envelope.for_tail, config, builder, session_id, state["last_trace"], head, "turn", cwd))
             if tail is not None:
                 sender.send(tail[0])
-                track(state, state["last_trace"], tail[1])
         for turn in turns:
             # Slash commands and local shell escapes look like prompts but no model call answers them
             if not transcript.answered(turn):
@@ -319,40 +519,13 @@ def process(
                 # Whatever is added to this turn later must not join the turn before it
                 state["last_trace"] = ""
                 continue
-            trace_id, envelopes, built = made
+            trace_id, envelopes = made
             sender.send(envelopes)
             state["last_trace"] = trace_id
-            track(state, trace_id, built)
 
-        for agent_id in known:
-            agent = state["agents"].get(agent_id)
-            if not isinstance(agent, dict):
-                continue
-            agent_path = Path(str(agent.get("path") or ""))
-            start = agent.get("offset", 0)
-            # A damaged entry is passed over, as one that is no record is
-            if not (isinstance(start, int) and start >= 0 and isinstance(agent.get("trace_id"), str)):
-                continue
-            if not isinstance(agent.get("parent_span_id"), str):
-                continue
-            # The state file is not proof: a path it names is sent only from the session's own subagents folder
-            own = transcript.own_subagent_file(path, agent_path)
-            if own and not agent_path.is_file():
-                continue
-            read = transcript.read_subagent(path, agent_path, start) if own else None
-            if read is None:
-                del state["agents"][agent_id]
-                storage.log(root, "subagent skipped, its file is outside the session's folder or is a link")
-                continue
-            items, agent_end = read
-            if items:
-                late = attempt(
-                    partial(envelope.for_tail, config, builder, session_id, agent["trace_id"], items, agent["parent_span_id"], cwd)
-                )
-                if late is not None:
-                    sender.send(late[0])
-                    track(state, agent["trace_id"], late[1])
-            agent["offset"] = agent_end
+        if config.capture_mode != "metadata":
+            files = agent_files(root, path, hook_input, agent_hook)
+            send_agents(root, config, builder, sender, state, path, session_id, cwd, files, drain)
 
         if passed:
             storage.log(root, f"fork copy not sent, turns: {passed}")
@@ -375,7 +548,14 @@ def run_worker(mode: str, raw: bytes, environ: Mapping[str, str] = os.environ) -
             check_key(root, load_with_sign_in(environ))
         # Only a Stop names the turn it ended. When a session ends, every turn in the file is over
         ended_turn = hook_input.get("prompt_id") if mode == "stop" else None
-        process(hook_input, environ, turn_ended=mode in TURN_END_MODES, ended_turn=ended_turn)
+        process(
+            hook_input,
+            environ,
+            turn_ended=mode in TURN_END_MODES,
+            ended_turn=ended_turn,
+            agent_hook=mode == "subagent-stop",
+            drain=mode == "session-end",
+        )
     except Exception as error:  # noqa: BLE001 - an exporter failure must never reach the session
         storage.log(root, f"worker error {type(error).__name__}")
 

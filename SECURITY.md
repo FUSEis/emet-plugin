@@ -12,7 +12,7 @@ The plugin runs as you, inside Claude Code's hooks. It holds one credential, the
 
 ### What it reads
 
-- **The session transcript** Claude Code names in the hook input, and in the folder Claude Code keeps beside it, that session's subagent transcripts and the tool outputs Claude Code saved to disk. A path the transcript names is used only when it resolves into that folder.
+- **The session transcript** Claude Code names in the hook input, and in the folder Claude Code keeps beside it, that session's subagent transcripts and the tool outputs Claude Code saved to disk. A path the transcript or a `SubagentStop` hook names is used only when it resolves into that folder.
 - **Claude Code's account file** (`~/.claude.json`, or the one in `CLAUDE_CONFIG_DIR`), for one value, `oauthAccount.emailAddress`. It is not read when `emet_email` is set.
 - **Its options**, from the environment Claude Code gives a hook.
 - **Its own data folder**, listed file by file in [claude/README.md](claude/README.md#where-data-goes-and-what-stays-local).

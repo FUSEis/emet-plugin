@@ -398,6 +398,20 @@ def log_lines(module):
     return sorted(set(lines))
 
 
+def test_the_status_skill_has_a_row_for_every_log_line_the_sender_writes_about_a_subagent():
+    from emet_claude import commands
+
+    text = (PLUGIN / "skills" / "status" / "SKILL.md").read_text(encoding="utf-8")
+    table = text.partition("| Log shows | Meaning | Fix |\n| --- | --- | --- |\n")[2].partition("\n\n")[0]
+    shown = [span for row in table.splitlines() for span in re.findall(r"`([^`]+)`", row.split(" | ")[0])]
+    lines = [line for line in log_lines(commands) if line.startswith("subagent")]
+    assert len(lines) == 6, "every storage.log call about a subagent is read"
+    for line in sorted(lines, key=lambda pattern: (-len(pattern.replace(".+", "")), pattern)):
+        matching = [span for span in shown if re.fullmatch(line, span)]
+        assert matching, f"no row of the skill's log table shows a line of the form {line}"
+        shown.remove(matching[0])
+
+
 def test_the_status_skill_has_a_row_for_every_log_line_the_report_check_and_the_prompt_hook_can_write():
     from emet_claude import checks, missed, sessions, verdicts, watch
 

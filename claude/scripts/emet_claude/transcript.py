@@ -24,6 +24,8 @@ PERSISTED_PATH = re.compile(r"Full output saved to: (\S+)")
 # Never read more than this from a saved tool output
 PERSISTED_MAX_BYTES = 8 * 1024 * 1024
 BINARY_PARTS = ("image", "document")
+# The tool a subagent delivers its report through, in auto mode
+HANDBACK_TOOL = "SubagentHandback"
 # How Claude Code names a turn a notice started, in turnOrigin and in origin.kind
 NOTICE_ORIGINS = ("task_notification", "task-notification")
 # How much of a prompt is searched for the plugin's own sentence; a wake is far shorter
@@ -249,6 +251,13 @@ def split_turns(entries: List[Tuple[int, Entry]]) -> Tuple[List[Tuple[int, Entry
     return head, turns
 
 
+def turn_trace_id(turn: List[Tuple[int, Entry]]) -> str:
+    """Returns the trace id a turn is sent under: the id of its first entry, or its place in the file when it has none."""
+    uuid = turn[0][1].get("uuid")
+    # Without an id every such turn of a session would land on one trace; the place in the file never changes
+    return uuid if isinstance(uuid, str) and uuid else f"turn-at-{turn[0][0]}"
+
+
 def answered(turn: List[Tuple[int, Entry]]) -> bool:
     return any(entry.get("type") == "assistant" for _, entry in turn)
 
@@ -332,13 +341,13 @@ def open_subagent_file(transcript: Path, path: Path) -> Optional[BinaryIO]:
     return None
 
 
-def read_subagent(transcript: Path, path: Path, offset: int) -> Optional[Tuple[List[Tuple[int, Entry]], int]]:
-    """Reads a subagent file as read_entries does, or returns None when open_subagent_file refuses it."""
+def read_subagent(transcript: Path, path: Path) -> Optional[Tuple[List[Tuple[int, Entry]], int]]:
+    """Reads a subagent file whole as read_entries does, or returns None when open_subagent_file refuses it."""
     handle = open_subagent_file(transcript, path)
     if handle is None:
         return None
     with handle:
-        return entries_of(handle, offset, sidechain=True)
+        return entries_of(handle, 0, sidechain=True)
 
 
 def subagents(transcript: Path) -> Dict[str, Tuple[Path, Dict[str, Any]]]:
