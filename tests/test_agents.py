@@ -865,6 +865,113 @@ def test_the_hook_of_one_run_does_not_give_its_answer_to_the_run_that_has_only_j
     assert [final_text(finals(env["spans"])[0]) for env in agent_traces(emet)] == ["ANSWER 1", "ANSWER 2"]
 
 
+def test_a_late_hook_of_one_run_does_not_give_its_answer_to_a_resumed_run_that_has_written_a_call(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="ANSWER 1")
+    transcript.agent_prompt(path, "check again", isMeta=True, origin={"kind": "coordinator"})
+    transcript.tool_use("msg_again1", "toolu_again", "Grep", {"pattern": "x"}, path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "ANSWER 1")
+    (first,) = agent_traces(emet)
+    assert final_text(finals(first["spans"])[0]) == "ANSWER 1"
+    transcript.tool_result("toolu_again", "x found", path=path, isSidechain=True)
+    transcript.text("msg_again2", "ANSWER 2", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "ANSWER 2")
+    assert [final_text(finals(env["spans"])[0]) for env in agent_traces(emet)] == ["ANSWER 1", "ANSWER 2"]
+    models = [span["response_id"] for span in spans_of(agent_traces(emet)) if span["kind"] == "model"]
+    assert "msg_again2" in models
+
+
+def test_a_resumed_run_that_gives_the_same_answer_is_sent_by_its_own_hook(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="ANSWER 1")
+    hook(transcript, environ, path, "a1", "ANSWER 1")
+    transcript.agent_prompt(path, "check again", isMeta=True, origin={"kind": "coordinator"})
+    transcript.text("msg_again", "ANSWER 1", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "ANSWER 1")
+    assert len(agent_traces(emet)) == 2
+
+
+def test_the_model_call_a_run_had_not_flushed_when_its_hook_sent_it_stays_in_the_turn(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    # Claude Code writes the last message after the hook has run
+    hook(transcript, environ, path, "a1", "found it")
+    (sent,) = agent_traces(emet)
+    assert final_text(finals(sent["spans"])[0]) == "found it"
+    transcript.text("msg_final", "found it", path=path, isSidechain=True, agentId="a1")
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    sweep(transcript, environ)
+    models = [span["response_id"] for span in spans_of(emet.envelopes) if span["kind"] == "model"]
+    assert models.count("msg_final") == 1 and len(agent_traces(emet)) == 1
+
+
+def test_a_run_sent_in_sanitized_mode_is_not_counted_again_by_a_turn_sent_in_metadata_mode(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent")
+    hook(transcript, environ, path, "a1", "found it")
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    models = [span["response_id"] for span in spans_of(emet.envelopes) if span["kind"] == "model"]
+    assert models.count("msg_a1_answer") == 1
+
+
+def test_a_run_sent_before_a_period_in_metadata_mode_is_not_counted_again_when_the_mode_is_back(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent")
+    hook(transcript, environ, path, "a1", "found it")
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    commands.process(transcript.hook_input(), environ, wait=0, turn_ended=False)
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "sanitized"
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    models = [span["response_id"] for span in spans_of(emet.envelopes) if span["kind"] == "model"]
+    assert models.count("msg_a1_answer") == 1
+
+
+def test_forgetting_the_oldest_subagents_does_not_make_the_turn_count_their_model_calls_again(transcript, environ, emet, monkeypatch):
+    monkeypatch.setattr(commands, "MAX_TRACKED_AGENTS", 2)
+    transcript.prompt("research it")
+    for number in range(4):
+        transcript.tool_use(f"msg_t{number}", f"toolu_a{number}", "Agent", {"prompt": "dig"})
+    for number in range(4):
+        path = transcript.finished_subagent(f"a{number}", f"toolu_a{number}", answer=f"answer {number}")
+        hook(transcript, environ, path, f"a{number}", f"answer {number}")
+    for number in range(4):
+        transcript.tool_result(f"toolu_a{number}", f"answer {number}")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    assert list(state(environ)["agent_runs"]) == ["a2", "a3"] and state(environ).get("agents_from", 0) == 0
+    models = [span["response_id"] for span in spans_of(emet.envelopes) if span["kind"] == "model"]
+    assert sorted(models) == sorted(set(models))
+    assert {f"msg_a{number}_answer" for number in range(4)} <= set(models)
+
+
+def test_a_run_whose_opening_prompt_came_before_the_cutoff_is_left_to_the_turn(transcript, environ, emet, clock):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent")
+    transcript.agent_prompt(path, "dig")
+    # The mode changes out of metadata between the prompt and the first reply
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    clock.now = start_of(transcript) + 0.5
+    commands.process(transcript.hook_input(), environ, wait=0, turn_ended=False)
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "sanitized"
+    commands.process(transcript.hook_input(), environ, wait=0, turn_ended=False)
+    transcript.text("msg_a", "found it", path=path, isSidechain=True, agentId="a1")
+    clock.now = start_of(transcript) + 1
+    hook(transcript, environ, path, "a1", "found it")
+    transcript.tool_result("toolu_agent", "found it")
+    transcript.text("msg_2", "Done.")
+    sweep(transcript, environ)
+    assert agent_traces(emet) == []
+    assert "model.msg_a" in {span["span_id"] for span in turn_trace(emet)["spans"]}
+
+
 def test_a_run_that_ends_in_thinking_is_not_taken_for_finished(transcript, environ, emet):
     launching_turn(transcript)
     path = transcript.subagent("a1", "toolu_agent")

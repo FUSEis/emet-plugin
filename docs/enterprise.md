@@ -95,7 +95,7 @@ The conversation should appear under **Conversations** with your team's name and
 | --- | --- | --- |
 | `sanitized` | Default. Developers work with ordinary code and data. | Pattern-based redaction catches known secret formats, not every secret. |
 | `full` | Sessions cannot contain secrets (sandboxes, demo data). | Only Emet keys are redacted. |
-| `metadata` | Content must never leave the machine. | Emet reports usage and cost, but cannot check claims. The developer's email is still sent. |
+| `metadata` | Content must never leave the machine. | Emet reports usage and cost, but cannot check claims. The usage of a background subagent that runs on after the turn that launched it was sent is not included. The developer's email is still sent. |
 
 Images and binary content are never sent in any mode.
 
@@ -105,6 +105,6 @@ Images and binary content are never sent in any mode.
 - It sends only to Emet (`https://app.emet.so`), over HTTPS, and refuses any other destination. The one exception is an Emet on the same machine, for plugin development.
 - It reads the session transcript, saved tool outputs and subagent transcripts in Claude Code's own project folder, and nothing outside it. It also parses Claude Code's account file (`~/.claude.json`) and keeps only `oauthAccount.emailAddress`. It runs no other program.
 - It writes only to its own data folder, with owner-only permissions on macOS and Linux. On Windows it has the access rules of the folder it sits in, normally the user profile. The status file and log never hold content or the key.
-- It sends each subagent run as a trace of its own, in the same conversation and under the same person as the session, with the capture mode you chose. In `metadata` mode no subagent trace is sent. These traces are recorded in Emet only: they never wake Claude.
+- It sends each subagent run as a trace of its own, in the same conversation and under the same person as the session, with the capture mode you chose. In `metadata` mode no subagent trace is sent, so a subagent's model calls are reported only with the turn that launched it. These traces are recorded in Emet only: they never wake Claude.
 - It also reads Emet's report on each turn it sent, and can hand Claude a notice about a report Emet flagged, which makes Claude speak once more, after the answer or with the developer's next prompt. [SECURITY.md](../SECURITY.md#what-it-does-not-trust) says how the report's text is handled before Claude reads it, and [claude/README.md](../claude/README.md#when-emet-disputes-a-claim) says when this happens.
 - [claude/README.md](../claude/README.md#what-is-sent) lists every field it sends in each mode.

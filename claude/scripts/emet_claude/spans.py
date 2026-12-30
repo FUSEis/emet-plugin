@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import agents, content, timestamps, transcript
 from .transcript import Entry
@@ -81,12 +81,20 @@ def tool_result_text(part: Dict[str, Any]) -> Any:
 
 
 class Builder:
-    def __init__(self, transcript_path: Path, capture: Capture, run_traces_from: Optional[float] = None) -> None:
-        """run_traces_from is None when no run of a subagent is sent as a trace of its own (metadata mode). Otherwise it is
-        the time a run must have started after to be sent, 0 when every run is."""
+    def __init__(
+        self,
+        transcript_path: Path,
+        capture: Capture,
+        run_traces_from: Optional[float] = None,
+        sent: Optional[Mapping[str, Sequence[Tuple[int, int]]]] = None,
+    ) -> None:
+        """run_traces_from is None when no run of a subagent is expected to be sent as a trace of its own. Otherwise it is
+        the time a run must have started after to be sent, 0 when every run is. sent maps a subagent to the stretches of
+        its file (first and last offset) whose runs were sent already, in whatever mode."""
         self.transcript_path = transcript_path
         self.capture = capture
         self.run_traces_from = run_traces_from
+        self.sent = sent or {}
         self._subagents: Optional[Dict[str, Tuple[Path, Dict[str, Any]]]] = None
 
     @property
@@ -299,6 +307,8 @@ class Builder:
         if read is None:
             return
         items, _ = read
+        # Before the opening prompt is cut off: a run starts at the prompt, not at the first reply
+        owned = self.carried_by_run(path, items)
         agent_id = str(meta.get("agentId") or path.stem.replace("agent-", ""))
         agent_span_id = span_id("agent", agent_id)
         times = timestamps.of(entry for _, entry in items)
@@ -319,29 +329,40 @@ class Builder:
             # Its redactions are counted on the Agent tool span, whose arguments hold the same prompt
             opening = self.message("user", transcript.text_of(items[0][1]), transcript.has_binary(items[0][1]))
             items = items[1:]
-        self.thread(items, agent_span_id, opening, built, main=False, since=started, owned=self.carried_by_run(path, items))
+        self.thread(items, agent_span_id, opening, built, main=False, since=started, owned=owned)
 
     def carried_by_run(self, path: Path, items: List[Tuple[int, Entry]]) -> Callable[[Entry], bool]:
         """Returns what says of an entry of a subagent's file that a run's own trace carries its model call.
 
         The turn then keeps the subagent's tool spans, which a report is checked against, and leaves out its model spans: the
-        run's trace owns the usage. A call stays when it is certain no trace of its run is sent: no run traces in this mode,
-        a run started before the cutoff or with no readable time, or a file the sender never takes. A run whose trace fails to
+        run's trace owns the usage. That is a call a run trace already sent holds, whatever the mode is now, and one of a run
+        that is still to be sent: it started after the cutoff. A call stays when it is certain no trace of its run is sent: a
+        run started before the cutoff or with no readable time, or a file the sender never takes. A run whose trace fails to
         send later, or never ends, is left out here and is in no trace.
         """
+        stretches = self.sent.get(agents.agent_id_of(path), ())
+        carried = {id(entry) for offset, entry in items if any(first <= offset <= last for first, last in stretches)}
+        carried |= self.expected_run_entries(path, items, stretches)
+        return (lambda entry: id(entry) in carried) if carried else keeps_all
+
+    def expected_run_entries(self, path: Path, items: List[Tuple[int, Entry]], stretches: Sequence[Tuple[int, int]]) -> Set[int]:
+        """Returns the ids of the entries of the runs that are still to be sent as traces of their own.
+
+        A run that began inside a stretch already sent is not one: what it added after that is in no trace."""
         if self.run_traces_from is None or not agents.agent_id(agents.agent_id_of(path)):
-            return keeps_all
+            return set()
         meta = agents.meta_of(path)
         if meta is None:
-            return keeps_all
+            return set()
         try:
             runs = agents.runs_of(path, meta, items)
         except Exception:  # noqa: BLE001 - the sender cannot read such a file either
-            return keeps_all
-        sent = {
+            return set()
+        return {
             id(entry)
             for run in runs
-            if run.started and not (self.run_traces_from and run.started <= self.run_traces_from)
+            if run.started
+            and not (self.run_traces_from and run.started <= self.run_traces_from)
+            and not any(first <= run.items[0][0] <= last for first, last in stretches)
             for _, entry in run.items
         }
-        return lambda entry: id(entry) in sent

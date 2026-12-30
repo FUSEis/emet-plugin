@@ -202,8 +202,15 @@ def migrate(state: Dict[str, Any]) -> None:
         state.setdefault("agents_from", pause.clock())
 
 
-def note_agent(state: Dict[str, Any], agent_id: str, keys: Sequence[str], ended: float, size: Optional[int]) -> None:
-    """Records the runs of a subagent as handled, and the size of its file when nothing in it is still going on.
+def note_agent(
+    state: Dict[str, Any],
+    agent_id: str,
+    keys: Sequence[str],
+    ended: float,
+    size: Optional[int],
+    spans: Sequence[Tuple[int, int]] = (),
+) -> None:
+    """Records the runs of a subagent as handled, the stretches of its file they came from, and its size when nothing is still going on.
 
     Oldest subagents are forgotten first. A run that ended before a forgotten one is never swept again."""
     known = agent_runs(state)
@@ -215,9 +222,15 @@ def note_agent(state: Dict[str, Any], agent_id: str, keys: Sequence[str], ended:
     known[agent_id] = {"runs": [*runs, *keys][-MAX_TRACKED_RUNS:], "ended": max(ended, number(earlier.get("ended")))}
     if size is not None:
         known[agent_id]["size"] = size
+    stretches = [*sent_stretches(earlier), *spans][-MAX_TRACKED_RUNS:]
+    if stretches:
+        known[agent_id]["sent"] = [list(stretch) for stretch in stretches]
     while len(known) > MAX_TRACKED_AGENTS:
         dropped = known.pop(next(iter(known)))
-        state["agents_from"] = max(number(state.get("agents_from")), number(dropped.get("ended") if isinstance(dropped, dict) else 0))
+        # Apart from agents_from: what was sent is not what was never sent
+        state["agents_forgotten"] = max(
+            number(state.get("agents_forgotten")), number(dropped.get("ended") if isinstance(dropped, dict) else 0)
+        )
 
 
 def agent_runs(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -227,6 +240,24 @@ def agent_runs(state: Dict[str, Any]) -> Dict[str, Any]:
         known = {}
         state["agent_runs"] = known
     return known
+
+
+def sent_stretches(record: Mapping[str, Any]) -> List[Tuple[int, int]]:
+    """Returns the first and last offset in a subagent's file of each run sent as a trace of its own."""
+    found: List[Tuple[int, int]] = []
+    saved = record.get("sent")
+    for item in saved if isinstance(saved, list) else []:
+        if isinstance(item, list) and len(item) == 2 and all(type(value) is int for value in item):
+            found.append((item[0], item[1]))
+    return found
+
+
+def sent_in_agents(state: Mapping[str, Any]) -> Dict[str, List[Tuple[int, int]]]:
+    """Returns, for each subagent, the stretches of its file that were sent as traces of their own."""
+    known = state.get("agent_runs")
+    return {
+        str(name): sent_stretches(record) for name, record in (known.items() if isinstance(known, dict) else []) if isinstance(record, dict)
+    }
 
 
 def remembered(record: Mapping[str, Any]) -> List[str]:
@@ -293,7 +324,7 @@ def send_agents(
         if meta is None or (swept >= MAX_SWEPT_RUNS and not hook and not drain):
             continue
         # Read again at each file: remembering a subagent can move it
-        cutoff = number(state.get("agents_from"))
+        cutoff = max(number(state.get("agents_from")), number(state.get("agents_forgotten")))
         try:
             info = file.stat()
         except OSError:
@@ -325,6 +356,7 @@ def send_agents(
             continue
         keys: List[str] = []
         ended = 0.0
+        stretches: List[Tuple[int, int]] = []
         going = False
         failed = False
         done = number(record.get("ended"))
@@ -359,8 +391,9 @@ def send_agents(
                     break
             keys.append(run.key)
             ended = max(ended, run.ended)
+            stretches.append((run.items[0][0], max(offset for offset, _ in run.items)))
             swept += 1
-        note_agent(state, agent_id, keys, ended, None if going or failed else end)
+        note_agent(state, agent_id, keys, ended, None if going or failed else end, stretches)
 
 
 def sent_turns(state: Mapping[str, Any]) -> List[str]:
@@ -430,7 +463,7 @@ def process(
             state["agents_from"] = pause.clock()
         # The runs sent as traces of their own carry their model calls, which a turn then leaves out
         run_traces_from = None if config.capture_mode == "metadata" else number(state.get("agents_from"))
-        builder = Builder(path, Capture(config.capture_mode, secrets=(config.emet_key,)), run_traces_from)
+        builder = Builder(path, Capture(config.capture_mode, secrets=(config.emet_key,)), run_traces_from, sent_in_agents(state))
         skipped: List[str] = []
 
         def attempt(build: Callable[[], Made]) -> Optional[Made]:

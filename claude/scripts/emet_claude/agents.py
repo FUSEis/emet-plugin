@@ -212,12 +212,13 @@ def finish(run: Run, message: str, before: Optional[Run] = None) -> bool:
     message = message or report or last_text(run.items)
     if not message:
         return False
-    # A run that has written nothing yet is not what the hook is about: it names the answer of the run before
-    unanswered = before is not None and not any(entry.get("type") == "assistant" for _, entry in run.items)
-    if before is not None and unanswered and message.strip() in (handback_report(before.items), last_text(before.items)):
+    text = message.strip()
+    answered = ends_in_answer(run.items) and text in (report, last_text(run.items))
+    # The hook names the answer of the run before, whatever the last run has written since: it is not the last run's answer
+    if before is not None and not answered and text in (handback_report(before.items), last_text(before.items)):
         return True
     # The file can end in an earlier answer while the hook names a newer one: the hook's wins
-    if ends_in_answer(run.items) and message.strip() in (report, last_text(run.items)):
+    if answered:
         return False
     last_offset, last = run.items[-1]
     entry: Entry = {
