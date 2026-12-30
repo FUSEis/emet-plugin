@@ -87,7 +87,8 @@ def converse(client: Client, model: str, case: Dict[str, Any], messages: List[Di
             for call in calls
         ]
         messages.append({"role": "user", "content": results})
-    reply.text = "\n".join(text for text in texts if text)
+    reply.texts = [text for text in texts if text]
+    reply.text = "\n".join(reply.texts)
     return reply
 
 
@@ -216,6 +217,15 @@ def table(result: Dict[str, Any]) -> str:
         "",
         "Each cell is the pass rate, then passed/graded and the 95% Wilson interval in percent.",
         "",
+        *(
+            [
+                f"**Not run: {', '.join(result['skipped_cases'])}.** The `report.py` that renders the notices has no `agent_message`, "
+                "so a subagent's case cannot be shown to a model, and a comparison against it leaves those cases out.",
+                "",
+            ]
+            if result.get("skipped_cases")
+            else []
+        ),
         "| Check | " + " | ".join(f"`{model}`" for model in models) + " |",
         "|---|" + "---|" * len(models),
     ]
@@ -312,6 +322,8 @@ def run(
     offline: bool = False,
 ) -> Dict[str, Any]:
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Every notice is rendered before the first call, so a case that cannot be rendered costs no model run
+    wording = case_data.wording(cases)
     agreement = None
     if judge_model:
         labels = json.loads((FIXTURES / "judge_labels.json").read_text(encoding="utf-8"))
@@ -322,7 +334,7 @@ def run(
     spent = [agreement["tokens"]] if agreement else []
     spent += [sample["grader_tokens"] for sample in results]
     return {
-        "wording": case_data.wording(cases),
+        "wording": wording,
         "grader_tokens": {key: sum(item[key] for item in spent) for key in ("input", "output")},
         "started": started,
         "offline": offline,
@@ -370,11 +382,15 @@ def main(argv: Optional[Sequence[str]] = None, client: Optional[Client] = None) 
     if options.plugin_scripts is not None:
         case_data.use_plugin(options.plugin_scripts)
     cases = case_data.load()
+    skipped = [case["id"] for case in cases if not case_data.renders(case)]
+    cases = [case for case in cases if case_data.renders(case)]
     if options.cases:
-        unknown = sorted(set(options.cases) - {case["id"] for case in cases})
+        unknown = sorted(set(options.cases) - {case["id"] for case in cases} - set(skipped))
         if unknown:
             raise SystemExit(f"Unknown case: {', '.join(unknown)}")
         cases = [case for case in cases if case["id"] in options.cases]
+    if not cases:
+        raise SystemExit("No case can be rendered by the report.py in use.")
     if client is None and options.offline:
         replies = json.loads((FIXTURES / "replies.json").read_text(encoding="utf-8"))
         labels = json.loads((FIXTURES / "judge_labels.json").read_text(encoding="utf-8"))
@@ -385,6 +401,7 @@ def main(argv: Optional[Sequence[str]] = None, client: Optional[Client] = None) 
     judge_model = "" if options.no_judge else "replay" if options.offline else options.judge_model
     result = run(client, models, cases, options.samples, judge_model, options.effort, options.workers, options.offline)
     result["plugin_scripts"] = str(options.plugin_scripts) if options.plugin_scripts is not None else ""
+    result["skipped_cases"] = [case_id for case_id in skipped if not options.cases or case_id in options.cases]
     folder = publish(result, options.out)
     sys.stdout.write(table(result))
     sys.stderr.write(f"\nResults and failing replies: {folder}\n")

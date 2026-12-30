@@ -107,6 +107,18 @@ def agent_of(envelope: Dict[str, Any]) -> str:
     return pending.plain(local.get(pending.AGENT)) if isinstance(local, dict) else ""
 
 
+def agent_type_of(envelope: Dict[str, Any]) -> str:
+    """Returns the type of the subagent an envelope was built for, or "". Read back from a queued file, so checked again."""
+    local = envelope.get(LOCAL)
+    return agents.kind(local.get(pending.AGENT_TYPE)) if isinstance(local, dict) else ""
+
+
+def nested_of(envelope: Dict[str, Any]) -> bool:
+    """Says whether an envelope was built for a subagent another subagent launched. Read back from a queued file, so checked again."""
+    local = envelope.get(LOCAL)
+    return isinstance(local, dict) and local.get(pending.NESTED) is True
+
+
 def sendable(envelope: Dict[str, Any]) -> Dict[str, Any]:
     """Returns the envelope as Emet is sent it, without what the plugin keeps for its own files."""
     return {key: value for key, value in envelope.items() if key != LOCAL}
@@ -119,7 +131,7 @@ def wrap(
     spans: List[Dict[str, Any]],
     resource_attrs: Dict[str, Any],
     title: str = "",
-    local: Optional[Dict[str, str]] = None,
+    local: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Returns the envelopes for one trace. Only the last carries end, so Emet seals the trace once.
 
@@ -266,6 +278,16 @@ def for_agent(config: Config, builder: Builder, session_id: str, run: agents.Run
     }
     # Same conversation as the session, and no title: the person's own prompts name it
     envelopes = wrap(
-        config, session_id, run.trace_id, [root, *built.spans], resource(config, first, cwd), "", {pending.AGENT: run.agent_id}
+        config,
+        session_id,
+        run.trace_id,
+        [root, *built.spans],
+        resource(config, first, cwd),
+        "",
+        {
+            pending.AGENT: run.agent_id,
+            **({pending.AGENT_TYPE: kind} if kind else {}),
+            **({pending.NESTED: True} if agents.nested(run.meta) else {}),
+        },
     )
     return envelopes

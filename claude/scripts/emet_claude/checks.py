@@ -26,11 +26,17 @@ polling of its turn. A turn without one is polled again after a later Stop.
 | `old_claude_code` | no | The Stop was not polled: Claude Code is older than 2.1.287, or its version could not be read. |
 | `no_person` | no | The Stop was not polled: no person is at the session (`claude -p`, the SDK). |
 
-A `flagged` line that was not handed over names the reason under "held": `shown_turn` (the turn
+A `flagged` line that was not handed over names the reason under "held": `agent_turn` (the report is about a
+subagent's own answer), `nested_agent` (about the answer of a subagent another subagent launched), `shown_turn` (the turn
 began with a prompt that carried an earlier verdict), `scheduled_turn` (Claude Code started the turn
 on a schedule), `wake_cap` (the session already had 3 wakes), `newer_turn` (a later turn had started
 or been delivered) or `late` (the report was ready more than 60 seconds after its turn ended).
-The first of the five that applies is the one named.
+The first of the seven that applies is the one named.
+
+A line about a subagent's own trace names its `agent_id` and `agent_type`, and `nested` when another subagent launched it.
+Such a trace is read apart from the turns, never wakes Claude and never counts toward the wakes. The saved verdict of an
+`agent_turn` is shown with the next prompt, under a cap of its own. A `nested_agent` has none: its answer went to the
+subagent that launched it, not to Claude, so it is listed by /emet:status and nothing more.
 
 Claude's answer in a `shown_turn` quotes the claims of the earlier verdict, and Emet flags such an
 answer again. So its report is read and recorded, and Claude is never told of it: no wake, and no
@@ -61,10 +67,15 @@ SCHEDULED_TURN = "scheduled_turn"
 CAPPED = "wake_cap"
 NEWER_TURN = "newer_turn"
 LATE = "late"
+# The report is about a subagent's own answer, which never wakes Claude
+AGENT_TURN = "agent_turn"
+# The same for a subagent another subagent launched: its answer went to that subagent, so Claude is never given its verdict
+NESTED_AGENT = "nested_agent"
 
 
-# Checks listed in the status file
+# Checks listed in the status file, and the same number more for subagents' own traces, so they never crowd out the turns
 RECENT_CHECKS = 5
+RECENT_AGENT_CHECKS = 5
 
 
 FLAGGED = report.FLAGGED
@@ -206,6 +217,18 @@ def record(root: Path, session_id: str, trace_uuid: str, outcome: str, ids: Opti
     return True
 
 
+def trimmed(listed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keeps the newest RECENT_CHECKS checks of turns and the newest RECENT_AGENT_CHECKS of subagents' traces, newest first."""
+    left = {False: RECENT_CHECKS, True: RECENT_AGENT_CHECKS}
+    kept = []
+    for item in listed:
+        by_agent = bool(item.get(pending.AGENT))
+        if left[by_agent] > 0:
+            left[by_agent] -= 1
+            kept.append(item)
+    return kept
+
+
 def show(root: Path, check: Optional[Dict[str, Any]] = None, wait: bool = True) -> None:
     """Lists the check in the status file, newest first and once per trace, with the pause of the report reads. Never raises."""
     lock = root / "status.lock"
@@ -221,7 +244,7 @@ def show(root: Path, check: Optional[Dict[str, Any]] = None, wait: bool = True) 
                 saved = status.get("checks")
                 earlier = saved if isinstance(saved, list) else []
                 others = [item for item in earlier if isinstance(item, dict) and item.get("trace_uuid") != check["trace_uuid"]]
-                status["checks"] = [check, *others][:RECENT_CHECKS]
+                status["checks"] = trimmed([check, *others])
             # A time only. The sender's own pause is shown by the sender
             status["reads_paused_until"] = pause.until(root, pause.READS)
             storage.write_json(root / "status.json", status)

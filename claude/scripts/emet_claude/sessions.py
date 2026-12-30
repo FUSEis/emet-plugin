@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
-from . import pending, storage, timestamps, transcript
+from . import pending, report, storage, timestamps, transcript
 
 # Read from the environment as a second sign of a session with no person at it. Not a plugin option
 ENTRYPOINT_NAME = "CLAUDE_CODE_ENTRYPOINT"
@@ -24,8 +24,8 @@ TAIL_BYTES = 1024 * 1024
 AHEAD_BYTES = 1024 * 1024
 
 
-# Keys that mark a pending line as something other than a delivered turn: a subagent's trace is one
-NOT_A_TRACE = ("finished", "skipped", "refused", pending.AGENT)
+# Keys that mark a pending line as something other than a delivered turn or a subagent's trace
+NOT_A_TRACE = ("finished", "skipped", "refused")
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,11 @@ class Trace:
     ended: float = 0.0
     # Whether Claude Code started the turn on a schedule, as the sender marked its line
     scheduled: bool = False
+    # The subagent's id and type when the trace is its own, else ""
+    agent_id: str = ""
+    agent_type: str = ""
+    # Whether another subagent launched it, as the sender marked its line
+    nested: bool = False
 
 
 def started_by_hook(hook_input: Mapping[str, Any]) -> bool:
@@ -156,16 +161,20 @@ def person_turns(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ]
 
 
-def delivered(lines: List[Dict[str, Any]], endpoint: str, by_plugin: bool = False) -> List[Trace]:
+def delivered(lines: List[Dict[str, Any]], endpoint: str, by_plugin: bool = False, agents: bool = False) -> List[Trace]:
     """Returns the turns delivered to this endpoint, once each, oldest first. Any other line is not a trace to poll.
 
     With by_plugin, the turns a hook of this plugin started instead. Those are never polled.
+    With agents, the subagents' own traces instead of the turns. They are polled under a quota of their own.
     """
     found: Dict[str, Trace] = {}
     for item in lines:
         if any(key in item for key in NOT_A_TRACE) or item.get("endpoint") != endpoint:
             continue
-        if (pending.STARTED_BY in item) != by_plugin:
+        if (pending.STARTED_BY in item) != by_plugin or (pending.AGENT in item) != agents:
+            continue
+        agent_id = pending.plain(item.get(pending.AGENT))
+        if agents and not agent_id:
             continue
         at = timestamps.parse(item.get("at"))
         if at is None:
@@ -189,9 +198,17 @@ def delivered(lines: List[Dict[str, Any]], endpoint: str, by_plugin: bool = Fals
                 pending.plain(item.get("prompt_id")),
                 ended.timestamp() if ended else 0.0,
                 item.get(pending.TURN_ORIGIN) == pending.SCHEDULED,
+                agent_id,
+                agents_kind(item.get(pending.AGENT_TYPE)),
+                item.get(pending.NESTED) is True,
             ),
         )
     return list(found.values())
+
+
+def agents_kind(value: Any) -> str:
+    """Returns a subagent type as the plugin writes one, else "". Read back from a file, so checked again."""
+    return value if isinstance(value, str) and report.AGENT_KIND.fullmatch(value) else ""
 
 
 def sender_done(lines: List[Dict[str, Any]], start: float) -> bool:

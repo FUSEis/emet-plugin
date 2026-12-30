@@ -68,6 +68,8 @@ EDGE_S = 1
 
 # Turns polled at once, newest first, so a long backlog cannot become a burst of requests
 MAX_WATCHED = 5
+# Subagent traces polled at once, newest first, on top of those: they never take a slot of the turns
+MAX_WATCHED_AGENTS = 5
 # A turn delivered longer ago than this is no longer polled
 MAX_AGE_S = 24 * 3600
 
@@ -243,9 +245,12 @@ def turn_end(trace: sessions.Trace, stop: Stop) -> float:
 def hold_reason(root: Path, config: Config, stop: Stop, trace: sessions.Trace, found: List[Dict[str, Any]]) -> str:
     """Returns why a flagged report is not handed to Claude, or "" when it is. stop is the session's latest Stop.
 
-    The first reason that applies is the one recorded: a turn that carried a verdict, a scheduled turn, the cap,
-    then a newer turn, then a late report.
+    The first reason that applies is the one recorded: a subagent's own answer, a turn that carried a verdict,
+    a scheduled turn, the cap, then a newer turn, then a late report.
     """
+    # The subagent's own answer: never a wake, so none of the rules below about waking applies
+    if trace.agent_id:
+        return checks.NESTED_AGENT if trace.nested else checks.AGENT_TURN
     # Its answer quotes the claims of the verdict it carried. Telling Claude of that would start a chain
     if trace.prompt_id and trace.prompt_id in checks.shown_prompts(found):
         return checks.SHOWN_TURN
@@ -331,20 +336,23 @@ def report_ids(document: Dict[str, Any]) -> Tuple[str, int]:
 def settle(root: Path, config: Config, stop: Stop, trace: sessions.Trace, document: Any) -> str:
     """Records a report that is ready. Returns the text to wake Claude with, or "" when Claude is not woken.
 
-    stop is the session's latest Stop. Text is returned only for a flagged report not yet recorded,
+    stop is the session's latest Stop. Never any text for a subagent's trace: its verdict is saved for the next prompt,
+    none for a nested one. Text is returned only for a flagged report not yet recorded,
     of a turn that carried no earlier verdict and was not started on a schedule, under the cap, of the turn that Stop ended,
     with no newer turn under way, ready within LATE_S of the end of that turn, and after it was recorded as handed over.
     """
     session_id = stop.session_id
     status = report.status(document)
+    # A subagent's trace says which subagent in every line it gets, so /emet:status can name it
+    who = named(trace)
     # Also a word report.py knows and this module does not list
     if status not in checks.REPORT_STATUSES:
-        checks.record(root, session_id, trace.trace_uuid, checks.UNREADABLE)
+        checks.record(root, session_id, trace.trace_uuid, checks.UNREADABLE, who)
         return ""
     report_uuid, revision = report_ids(document)
     ids = {"report_uuid": report_uuid, "revision": revision}
     if status != checks.FLAGGED:
-        checks.record(root, session_id, trace.trace_uuid, status, ids)
+        checks.record(root, session_id, trace.trace_uuid, status, {**ids, **who})
         return ""
     found = checks.checks(root, session_id)
     if checks.known(found, trace.trace_uuid, report_uuid, revision):
@@ -364,13 +372,14 @@ def settle(root: Path, config: Config, stop: Stop, trace: sessions.Trace, docume
         # True only once the hand-over is recorded. Even then it is not proof that Claude told the user
         "handed": False,
         # The rendered text only, never the document
-        "text": report.missed_message(document, *link),
+        "text": report.agent_message(document, trace.agent_type, *link) if trace.agent_id else report.missed_message(document, *link),
+        **who,
     }
-    # A verdict Claude is never told of is not kept: no report text rests on disk without a use
-    if held != checks.SHOWN_TURN:
+    # A verdict Claude is never told of, in a wake or with a prompt, is not kept: no report text rests on disk without a use
+    if held not in (checks.SHOWN_TURN, checks.NESTED_AGENT):
         verdicts.save_verdict(root, verdict)
     # Recorded before Claude is woken, so a crash in between cannot wake it twice
-    line = {"handed": not held, **({"held": held} if held else {}), **ids, "prompt_version": report.PROMPT_VERSION}
+    line = {"handed": not held, **({"held": held} if held else {}), **ids, **who, "prompt_version": report.PROMPT_VERSION}
     if not checks.record(root, session_id, trace.trace_uuid, checks.FLAGGED, line):
         return ""
     if held:
@@ -384,16 +393,26 @@ def settle(root: Path, config: Config, stop: Stop, trace: sessions.Trace, docume
 def close(root: Path, config: Config, session_id: str, outcome: str, only: Optional[Set[str]] = None) -> str:
     """Ends a run early: every turn still waiting is recorded as not checked, and stays to be polled after a later Stop.
 
-    With only, just those turns are recorded.
+    With only, just those turns are recorded, and a subagent's trace among them too.
     """
-    for trace in unchecked(root, config, session_id, outcome):
+    for trace in unchecked(root, config, session_id, outcome, only is not None):
         if only is None or trace.trace_uuid in only:
-            checks.record(root, session_id, trace.trace_uuid, outcome)
+            checks.record(root, session_id, trace.trace_uuid, outcome, named(trace))
     return ""
 
 
-def unchecked(root: Path, config: Config, session_id: str, outcome: str) -> List[sessions.Trace]:
-    """Returns the delivered turns with no final outcome, less than a day old, whose last outcome is not this one already."""
+def named(trace: sessions.Trace) -> Dict[str, Any]:
+    """Returns the ids a check of a subagent's trace carries, and that it is nested when it is, or nothing for a turn."""
+    if not trace.agent_id:
+        return {}
+    return {"agent_id": trace.agent_id, "agent_type": trace.agent_type, **({"nested": True} if trace.nested else {})}
+
+
+def unchecked(root: Path, config: Config, session_id: str, outcome: str, agents: bool = False) -> List[sessions.Trace]:
+    """Returns the delivered turns with no final outcome, less than a day old, whose last outcome is not this one already.
+
+    With agents, the subagents' traces too.
+    """
     found = checks.checks(root, session_id)
     done = checks.settled(found)
     last = {item["trace_uuid"]: item.get("outcome") for item in found if isinstance(item.get("trace_uuid"), str)}
@@ -401,6 +420,7 @@ def unchecked(root: Path, config: Config, session_id: str, outcome: str) -> List
     return [
         trace
         for trace in sessions.delivered(pending.lines(root, session_id), config.endpoint)
+        + (sessions.delivered(pending.lines(root, session_id), config.endpoint, agents=True) if agents else [])
         if trace.trace_uuid not in done and now - trace.at <= MAX_AGE_S and last.get(trace.trace_uuid) != outcome
     ]
 
@@ -443,17 +463,19 @@ def follow(root: Path, config: Config, stop: Stop) -> str:
             if trace.trace_uuid not in done:
                 done.add(trace.trace_uuid)
                 checks.record(root, session_id, trace.trace_uuid, checks.OWN_COMMAND if trace.trace_uuid in commands else checks.WAKE_TURN)
-        waiting = []
-        for trace in sessions.delivered(lines, config.endpoint):
+        waiting: List[sessions.Trace] = []
+        waiting_agents: List[sessions.Trace] = []
+        for trace in [*sessions.delivered(lines, config.endpoint), *sessions.delivered(lines, config.endpoint, agents=True)]:
             if trace.trace_uuid in done:
                 continue
             # The system clock: the line was stamped by another process
             if pause.clock() - trace.at > MAX_AGE_S:
                 done.add(trace.trace_uuid)
-                checks.record(root, session_id, trace.trace_uuid, checks.EXPIRED)
+                checks.record(root, session_id, trace.trace_uuid, checks.EXPIRED, named(trace))
                 continue
-            waiting.append(trace)
-        watched = waiting[-MAX_WATCHED:]
+            (waiting_agents if trace.agent_id else waiting).append(trace)
+        # Each kind has its own quota, so a fan-out of subagents never takes the turns' slots
+        watched = [*waiting[-MAX_WATCHED:], *waiting_agents[-MAX_WATCHED_AGENTS:]]
         if watched:
             idle_since = now
         elif sessions.sender_done(lines, stop.at) or now - idle_since >= IDLE_S:
@@ -461,8 +483,9 @@ def follow(root: Path, config: Config, stop: Stop) -> str:
         for trace in watched:
             first = max(now, start + FIRST_S)
             plan = plans.setdefault(trace.trace_uuid, Plan(first, soonest=first))
-            # A change of the system clock moves the edge of the window after the read was planned
-            plan.due = before_the_window_closes(plan.due, turn_end(trace, stop), plan.soonest)
+            # A change of the system clock moves the edge of the window after the read was planned. A subagent's report has no window
+            if not trace.agent_id:
+                plan.due = before_the_window_closes(plan.due, turn_end(trace, stop), plan.soonest)
             if plan.due > now:
                 continue
             # Checked before each request: the ones before it in this pass can each take the full timeout
@@ -481,7 +504,7 @@ def follow(root: Path, config: Config, stop: Stop) -> str:
                     return text
             elif answer.status == 404 and answer.code in checks.FINAL_MISSES:
                 done.add(trace.trace_uuid)
-                checks.record(root, session_id, trace.trace_uuid, answer.code)
+                checks.record(root, session_id, trace.trace_uuid, answer.code, named(trace))
             elif answer.status in (401, 403):
                 return close(root, config, session_id, checks.KEY_REFUSED)
             elif answer.status == 429:
@@ -495,7 +518,9 @@ def follow(root: Path, config: Config, stop: Stop) -> str:
                 wait = max(float(STEPS_S[min(plan.step, len(STEPS_S) - 1)]), answer.retry_after or 0.0)
                 plan.step += 1
                 plan.soonest = pause.steady() + max(float(STEPS_S[0]), answer.retry_after or 0.0)
-                plan.due = before_the_window_closes(pause.steady() + wait * (1 + extra()), turn_end(trace, stop), plan.soonest)
+                plan.due = pause.steady() + wait * (1 + extra())
+                if not trace.agent_id:
+                    plan.due = before_the_window_closes(plan.due, turn_end(trace, stop), plan.soonest)
         now = pause.steady()
         due = [plans[trace.trace_uuid].due for trace in watched if trace.trace_uuid not in done]
         until = min([*due, now + TICK_S, start + BUDGET_S])

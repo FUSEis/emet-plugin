@@ -1032,7 +1032,7 @@ def test_a_turn_that_carried_a_verdict_is_the_first_reason_a_report_is_held_for(
     trace = sessions.Trace(T1, clock.now, "", "prompt-1", clock.now - watch.LATE_S - 1)
     found = checks.checks(root(environ), SESSION)
     assert watch.hold_reason(root(environ), config.load(environ), latest, trace, found) == checks.SHOWN_TURN
-    assert f"`{checks.SHOWN_TURN}`" in checks.__doc__ and "The first of the five that applies" in checks.__doc__
+    assert f"`{checks.SHOWN_TURN}`" in checks.__doc__ and "The first of the seven that applies" in checks.__doc__
     # A trace that names no turn is never taken for one that carried a verdict
     check(environ, clock.now, T3, "shown", prompt_id="")
     unnamed = sessions.Trace(T1, clock.now, "", "", clock.now)
@@ -1046,3 +1046,85 @@ def test_main_runs_the_prompt_hook_in_its_own_mode(session, environ, clock, capf
     monkeypatch.setattr(commands, "spawn_worker", lambda mode, raw: seen.append("worker"))
     assert commands.main([commands.PROMPT_MODE]) == 0
     assert seen == [b'{"session_id": "s"}'], "the prompt mode runs the prompt hook and starts no worker"
+
+
+def held_by_agent(environ, at, trace=T2, kind="reviewer"):
+    """A flagged report on a subagent's own answer: its line and its file. Returns the verdict."""
+    check(environ, at, trace, handed=False, held=checks.AGENT_TURN, agent_id="a1", agent_type=kind)
+    text = report.agent_message(flagged(), kind, ENDPOINT, SESSION, CONVERSATION)
+    return save(environ, at, trace, text=text, agent_id="a1", agent_type=kind)
+
+
+def expected_agent(verdict):
+    shown = {
+        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": verdict["text"]},
+        "systemMessage": missed.AGENT_USER_LINE,
+    }
+    return json.dumps(shown).encode("ascii")
+
+
+def test_a_flagged_report_on_a_subagents_answer_comes_with_the_next_prompt_with_its_own_wording_and_line(
+    session, environ, clock, capfdbinary
+):
+    verdict = held_by_agent(environ, clock.now)
+    assert run(session, environ, capfdbinary) == expected_agent(verdict)
+    assert verdict["text"].startswith(report.AGENT_OPENING) and missed.AGENT_USER_LINE != missed.USER_LINE
+    assert lines(environ) == [(T2, "flagged"), (T2, "shown")] and files(environ) == []
+    # The showing replaces the flagged entry in the status file, so it still names the subagent
+    shown = [item for item in checks.checks(root(environ), SESSION) if item["outcome"] == "shown"]
+    assert [(item["agent_id"], item["agent_type"]) for item in shown] == [("a1", "reviewer")]
+
+
+def test_a_verdict_on_a_turn_is_shown_before_one_on_a_subagents_answer_whatever_their_times(session, environ, clock, capfdbinary):
+    turn = held(environ, clock.now, T1)
+    clock.advance(60)
+    # Saved after the turn's, as a subagent's verdict is: the turn's one held back is still the first the person sees
+    agents = [held_by_agent(environ, clock.now + step, trace) for step, trace in ((0, T2), (30, T3))]
+    assert run(session, environ, capfdbinary) == expected(turn)
+    assert run(session, environ, capfdbinary, prompt_id="prompt-3") == expected_agent(agents[1]), "then the newest of the subagents'"
+    assert run(session, environ, capfdbinary, prompt_id="prompt-4") == expected_agent(agents[0])
+    assert [trace for trace, outcome in lines(environ) if outcome == "shown"] == [T1, T3, T2]
+
+
+def test_a_verdict_on_a_subagents_answer_never_goes_into_a_subagents_own_prompt(session, environ, clock, capfdbinary):
+    held_by_agent(environ, clock.now)
+    assert run(session, environ, capfdbinary, agent_id="a1") == b"", "the prompt a subagent works from is not one a person sent"
+    assert files(environ) == [f"{SESSION}.{T2}.1.json"] and lines(environ) == [(T2, "flagged")]
+
+
+def test_the_showings_of_reports_on_subagents_answers_are_counted_apart_from_the_others(session, environ, clock, capfdbinary):
+    assert missed.AGENT_SHOW_CAP == 3
+    traces = iter(str(uuid.UUID(int=number)) for number in range(1, 20))
+    prompts = iter(f"prompt-{number}" for number in range(2, 20))
+
+    def shown(by_agent):
+        clock.advance(1)
+        trace = next(traces)
+        verdict = held_by_agent(environ, clock.now, trace) if by_agent else held(environ, clock.now, trace)
+        return run(session, environ, capfdbinary, prompt_id=next(prompts)) == (expected_agent(verdict) if by_agent else expected(verdict))
+
+    assert [shown(True) for _ in range(3)] == [True] * 3
+    assert [shown(False) for _ in range(3)] == [True] * 3, "subagents do not use up the showings of a person's own turns"
+    over = [held_by_agent(environ, clock.now, next(traces))["trace_uuid"], held(environ, clock.now, next(traces))["trace_uuid"]]
+    assert run(session, environ, capfdbinary, prompt_id=next(prompts)) == b"" and files(environ) == []
+    assert f"verdict {over[0]} removed, the session already had 3 showings for subagents' answers\n" in log(environ)
+    assert f"verdict {over[1]} removed, the session already had 3 showings\n" in log(environ)
+    assert [outcome for _, outcome in lines(environ)].count("shown") == 6
+
+
+def test_a_verdict_of_a_subagent_is_shown_only_when_its_text_is_the_subagent_wording(session, environ, clock, capfdbinary):
+    check(environ, clock.now, T2, handed=False, held=checks.AGENT_TURN, agent_id="a1", agent_type="reviewer")
+    # The other wording with the subagent's keys, and the subagent's wording with no keys
+    save(environ, clock.now, T2, agent_id="a1", agent_type="reviewer")
+    assert run(session, environ, capfdbinary) == b"" and "verdict not shown, text" in log(environ)
+    save(environ, clock.now, T2, text=report.agent_message(flagged(), "reviewer", ENDPOINT, SESSION, CONVERSATION))
+    assert run(session, environ, capfdbinary, prompt_id="prompt-3") == b"" and log(environ).count("verdict not shown, text") == 2
+    save(
+        environ,
+        clock.now,
+        T2,
+        agent_id="../a",
+        agent_type="reviewer",
+        text=report.agent_message(flagged(), "reviewer", ENDPOINT, SESSION, CONVERSATION),
+    )
+    assert run(session, environ, capfdbinary, prompt_id="prompt-4") == b"" and "verdict not shown, shape" in log(environ)
