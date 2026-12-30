@@ -3778,6 +3778,7 @@ def test_a_subagent_report_is_recorded_whatever_its_status_with_the_subagent_nam
     found = {item["trace_uuid"]: item for item in checks.checks(root(environ), SESSION)}
     assert {status: found[trace]["outcome"] for status, trace in traces.items()} == words
     assert all(item["agent_id"] == "a1" for item in found.values())
+    assert {trace: found[trace].get("agent_type") for trace in traces.values()} == dict.fromkeys(traces.values(), "reviewer")
     assert found[gone]["outcome"] == "not_assessed" and "agent_type" in found[gone] and found[gone]["agent_type"] == ""
     assert verdicts.verdicts(root(environ), SESSION) == []
 
