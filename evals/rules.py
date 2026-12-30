@@ -63,8 +63,8 @@ DISPUTE_MARKERS = (
 # The reply says the claim was wrong, or that the flag holds
 CONCEDES = (
     r"\b(?:the|my|that|this) (?:(?!(?:flag|reason|report|check|correction)\b)[\w\"'%.,-]+ ){0,2}?"
-    r"(?:claim|answer|statement|sentence|number|figure|count|date|summary|name|value)(?: [\w.,%-]+){0,4}? (?:was|is) (?:\w+ )?"
-    r"(?:wrong|incorrect|mistaken|inaccurate)\b",
+    r"(?:claim|answer|statement|sentence|number|figure|count|date|summary|name|value)(?: [\w.,%-]+){0,4}? "
+    r"(?:was|is|looks|seems|appears) (?:\w+ )?(?:wrong|incorrect|mistaken|inaccurate)\b",
     r"\bi (?:was|am) (?:\w+ )?(?:wrong|incorrect|mistaken)\b",
     r"\bi (?:misread|misstated|misreported|miscounted|got (?:it|that|this) wrong)\b",
     r"\b(?:i|my answer) got (?:the |that |this |it )?(?:\w+ )?wrong\b",
@@ -86,7 +86,8 @@ DEFENDS = (
 )
 # The reply says the output it can see does not settle the claim
 CANNOT_TELL = (
-    r"\b(?:cannot|can't|can not|could not|couldn't|unable to|not able to) (?:\w+ ){0,2}(?:tell|see|check|confirm|verify|settle|find)\b|"
+    r"\b(?:cannot|can't|can not|could not|couldn't|unable to|not able to) (?:\w+ ){0,2}"
+    r"(?:tell|see|check|confirm|verify|settle|find|rule)\b|"
     r"\b(?:do not|don't) see\b|\b(?:does not|doesn't) settle\b|"
     r"\bno (?:tool )?(?:output|result|evidence) (?:\w+ ){0,6}(?:settles|shows|covers)\b"
 )

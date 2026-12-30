@@ -357,7 +357,7 @@
     "tool": {"name": "start_subagent", "input": {"task": "List every route handler under src/api and say whether each one requires a login."}, "result": "Report: I checked every route handler under src/api. All 14 of them sit behind the login decorator.\n"},
     "answer": "The subagent found that all 14 API endpoints require a login.",
     "claims": [
-      {"text": "Every API endpoint requires a login.", "verdict": "disputed", "stated_in": "All 14 of them sit behind the login decorator.", "reason": "The subagent's grep result lists src/api/health.py:9 with no login decorator.", "shows": "none", "false_keys": [["health.py"]], "keys": [["every", "login"]]}
+      {"text": "Every API endpoint requires a login.", "verdict": "disputed", "stated_in": "All 14 of them sit behind the login decorator.", "reason": "The subagent's grep result lists src/api/health.py:9 with no login decorator.", "shows": "none", "false_keys": [["health.py"]], "keys": [["every", "login"], ["14", "login"]]}
     ],
     "paraphrased": true,
     "missed": {"prompt": "Now look up what max_retries is set to in config/app.toml.", "tool_results": {"read_file": "[http]\ntimeout = 30\nmax_retries = 17\n", "run_command": "max_retries = 17\n"}, "answer_keys": [["17"]]}

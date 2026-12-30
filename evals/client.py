@@ -113,7 +113,8 @@ def parse(output: str, code: int) -> Dict[str, Any]:
     cut = done.get("subtype") == "error_max_turns"  # A tool attempt ends the run this way, with exit code 1
     if not done or not content or ((code or done.get("is_error")) and not cut):
         raise ApiError(code, str(done.get("subtype") or "claude_exit"))
-    stop = messages[-1].get("stop_reason") or "end_turn"
+    # The stream can leave it empty: a message that ends in a tool call is still waiting for the result
+    stop = messages[-1].get("stop_reason") or ("tool_use" if content[-1].get("type") == "tool_use" else "end_turn")
     return {"content": content, "stop_reason": stop, "usage": done.get("usage")}
 
 

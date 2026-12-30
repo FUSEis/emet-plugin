@@ -87,7 +87,8 @@ def converse(client: Client, model: str, case: Dict[str, Any], messages: List[Di
             for call in calls
         ]
         messages.append({"role": "user", "content": results})
-    reply.text = "\n".join(text for text in texts if text)
+    reply.texts = [text for text in texts if text]
+    reply.text = "\n".join(reply.texts)
     return reply
 
 
