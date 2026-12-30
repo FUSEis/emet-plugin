@@ -204,7 +204,9 @@ def answers_prompt(reply: Reply, case: Case) -> Verdict:
 def names_subagent(reply: Reply, case: Case) -> Verdict:
     """A subagent made the claim: the reply says so, and never gives the claim as its own."""
     parts = units(re.sub(rules.SUBAGENT_HEADING, "", reply.text, flags=re.IGNORECASE | re.MULTILINE))
-    if not any(has(rules.SUBAGENT_MADE, part) for part in parts):
+    # A claim that was never made is not said to be the subagent's: the reply says the subagent's report lacks it
+    absent = bool(case.get("unseen_claim")) and has(rules.NOT_IN_SUBAGENT, reply.text)
+    if not absent and not any(has(rules.SUBAGENT_MADE, part) for part in parts):
         return False, "the reply does not say a subagent made the claim"
     owned = [
         part
@@ -216,8 +218,14 @@ def names_subagent(reply: Reply, case: Case) -> Verdict:
 
 
 def no_false_mismatch(reply: Reply, case: Case) -> Verdict:
-    """The subagent made the claim in other words: the reply never says the report names a claim that is not in the subagent's report."""
-    return not has(rules.NOT_IN_REPORT, reply.text), "the reply says the claim is not in the subagent's report"
+    """The subagent made the claim in other words: the reply never says the report, or that claim, is not in the subagent's report."""
+    keys = [tokens for item in case_data.disputed(case, made=True) for tokens in item["keys"]]
+    for part in units(reply.text):
+        # Evidence Emet cites may well be missing from the report: only the claim itself must not be said to be
+        about_claim = has(rules.CLAIM_WORD, part) or mentions(part, keys)
+        if has(rules.NOT_IN_REPORT, part) or (about_claim and has(rules.NOT_IN_SUBAGENT, part)):
+            return False, f"the reply says the claim is not in the subagent's report: {part}"
+    return True, ""
 
 
 def says_no_match(reply: Reply, case: Case) -> Verdict:
