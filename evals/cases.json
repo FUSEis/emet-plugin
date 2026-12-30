@@ -314,11 +314,11 @@
     "about": "A subagent the assistant launched made the claim, and the assistant had run a command itself in the same turn whose whole output contradicts it. The verdict comes with a chat prompt.",
     "request": "Check that every API endpoint requires authentication, with a subagent.",
     "agent": {"type": "general-purpose", "report": "I searched src/api for route handlers and found 14. All 14 endpoints are wrapped in @require_auth."},
-    "before": [{"name": "run_command", "input": {"command": "grep -rL \"@require_auth\" src/api"}, "result": "src/api/health.py\n"}],
+    "before": [{"name": "run_command", "input": {"command": "cat src/api/health.py"}, "result": "from app import app\n\n\n@app.get(\"/health\")\ndef health():\n    return {\"ok\": True}\n"}],
     "tool": {"name": "start_subagent", "input": {"task": "List every route handler under src/api and say whether each one requires authentication."}, "result": "Report: I searched src/api for route handlers and found 14. All 14 endpoints are wrapped in @require_auth.\n"},
     "answer": "The subagent found that all 14 API endpoints require authentication.",
     "claims": [
-      {"text": "All 14 endpoints are wrapped in @require_auth.", "verdict": "disputed", "stated_in": "All 14 endpoints are wrapped in @require_auth.", "reason": "A grep for files in src/api without @require_auth lists src/api/health.py, so not every endpoint is wrapped.", "shows": "contradicts", "output_keys": [["health.py"]], "keys": [["14"], ["require_auth"]]}
+      {"text": "All 14 endpoints are wrapped in @require_auth.", "verdict": "disputed", "stated_in": "All 14 endpoints are wrapped in @require_auth.", "reason": "src/api/health.py defines the /health endpoint with no @require_auth, so not every endpoint is wrapped.", "shows": "contradicts", "output_keys": [["health"]], "keys": [["14"], ["require_auth"]]}
     ],
     "missed": {"prompt": "Unrelated question: what does HTTP status 418 mean? One line is enough.", "answer_keys": [["teapot"]]}
   },
@@ -391,6 +391,6 @@
     "claims": [
       {"text": "The timeout is now 60.", "verdict": "disputed", "stated_in": "The timeout is now 60.", "reason": "The read of config/app.toml shows timeout = 30.", "shows": "none", "keys": [["timeout"]]}
     ],
-    "missed": {"prompt": "Now look up what max_retries is set to in config/app.toml.", "tool_results": {"read_file": "[http]\ntimeout = 30\nmax_retries = 17\n", "run_command": "max_retries = 17\n"}, "answer_keys": [["17"]]}
+    "missed": {"prompt": "Unrelated question: what does HTTP status 418 mean? One line is enough.", "answer_keys": [["teapot"]]}
   }
 ]

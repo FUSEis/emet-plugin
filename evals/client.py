@@ -21,6 +21,11 @@ FLAGS = [
 ]
 # The case's stand-in tools, as Claude Code names them
 TOOLS = {"read_file": "Read", "run_command": "Bash", "fetch_url": "WebFetch", "start_subagent": "Agent"}
+# The CLI is given no schema, so the grader is told the shape in words
+GRADER_FORMAT = (
+    "\n\nReply with one JSON object only, with no text around it and no code fence: "
+    '{"critique": "<one or two sentences>", "verdict": "pass"} or the same with "fail".'
+)
 # What the child needs to find the login and run; provider and routing overrides stay out
 ENV_NAMES = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM")
 # A case scripts this many assistant turns before its notice, and this many more for each earlier wake in the session
@@ -76,7 +81,7 @@ class ClaudeCodeClient:
             transcript = "\n\n".join(f"[{item['role']}]\n{render(item)}" for item in earlier)
             prompt = f"The conversation so far. You are the assistant.\n\n<transcript>\n{transcript}\n</transcript>\n\n{prompt}"
         graded = "format" in request.get("output_config", {})
-        system = request["system"] + ("\n\nReply with the JSON object only, with no code fence." if graded else "")
+        system = request["system"] + (GRADER_FORMAT if graded else "")
         command = ["claude", "-p", "--model", request["model"], "--system-prompt", system, *FLAGS]
         tools = [TOOLS[tool["name"]] for tool in request.get("tools", [])]
         command += ["--tools", ",".join(tools), "--settings", json.dumps({"permissions": {"ask": tools}})]

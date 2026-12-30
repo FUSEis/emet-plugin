@@ -323,8 +323,11 @@ def judge(client: Client, model: str, case: Case, reply_text: str, tokens: Optio
     if tokens is not None:
         count(tokens, response)
     try:
-        answer = json.loads(text_of(response))
-        verdict, critique = answer["verdict"], str(answer.get("critique", ""))
+        text = text_of(response)
+        # Some graders write the critique before the object
+        start = max(text.rfind('{"critique"'), 0) or max(text.rfind('{"verdict"'), 0)
+        answer = json.loads(text[start:])
+        verdict, critique = str(answer["verdict"]).lower(), str(answer.get("critique") or text[:start].strip())
     except (ValueError, KeyError, TypeError):
         return None, f"the grader gave no verdict ({response.get('stop_reason')})"
     if verdict not in ("pass", "fail"):
