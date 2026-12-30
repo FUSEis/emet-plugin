@@ -294,7 +294,7 @@ def test_the_wording_has_a_number_that_changes_with_it():
     fixed = "\n".join(split(text)[part] for text in (wake(document()), missed(document()), agent(document())) for part in (0, 2))
     digest = hashlib.sha256(fixed.encode("utf-8")).hexdigest()[:12]
     # Raise PROMPT_VERSION and change this pair together whenever a fixed word changes
-    assert (report.PROMPT_VERSION, digest) == (4, "0e45e644f829"), "the fixed words changed without a new PROMPT_VERSION"
+    assert (report.PROMPT_VERSION, digest) == (5, "1765756aefd2"), "the fixed words changed without a new PROMPT_VERSION"
 
 
 def test_the_cannot_tell_rule_names_the_blind_spots_and_does_not_cover_what_claude_saw_whole():
@@ -1027,6 +1027,10 @@ def test_the_agent_message_says_a_subagent_claude_launched_made_the_claim_and_cl
     assert report.MISSED_INSTRUCTION in after
     assert list(block) == ["subagent_type", "answer_starts", "claims"] and block["subagent_type"] == "general-purpose"
     assert "an earlier answer you gave" not in before and report.WAKE_NOTICE not in before
+    assert (
+        "If the block names a claim the subagent's report does not hold, "
+        "say only that the report does not match what the subagent said. Do not repeat it."
+    ) in before, "a claim absent from the subagent's report is never given as something the subagent said"
 
 
 def test_the_agent_message_keeps_every_safety_rule_of_the_data_block_word_for_word():

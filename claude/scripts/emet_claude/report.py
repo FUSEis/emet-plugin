@@ -70,7 +70,7 @@ MISSED_OPENING = (
 )
 # The number of this wording, kept with each saved verdict and check. Raise it with any change to the fixed words
 # The wording is described in claude/README.md, SECURITY.md, CONTRIBUTING.md (the live check), evals/ and the changelog entry
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5
 # How a message comes to Claude: the wake itself, a verdict the wake missed, or the verdict of a subagent's answer
 WAKE = "wake"
 MISSED = "missed"
@@ -122,6 +122,8 @@ AGENT_REPLY_RULES = (
     'Then give each disputed claim on its own line, in the form Disputed: "the claim, quoted as the subagent stated it". '
     "Never restate a disputed claim as a plain statement.",
     "After each claim, give Emet's reason in plain words, then your reading.",
+    "If the block names a claim the subagent's report does not hold, "
+    "say only that the report does not match what the subagent said. Do not repeat it.",
     "You saw only the subagent's final report, never the tool results it worked from. "
     "So unless a tool result you saw whole in this session settles the claim, say you cannot tell whether it holds, and why.",
     "If output you saw whole contradicts the claim, say the claim was wrong and the value it shows. "
