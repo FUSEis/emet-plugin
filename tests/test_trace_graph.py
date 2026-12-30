@@ -335,3 +335,66 @@ def test_notified_reads_only_a_system_notice():
     assert reader.notified({**notice, "message": {"content": "<task-notification>\n<task-id>a b</task-id>"}}) == []
     many = "\n".join(notice_text(f"a{index}", f"toolu_{index}") for index in range(40))
     assert len(reader.notified({**notice, "message": {"content": many}})) == reader.NOTIFICATIONS_MAX
+
+
+def test_a_short_message_found_inside_a_longer_prompt_does_not_resume_the_run(transcript, environ, emet):
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    transcript.prompt("ask it again")
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "a1", "message": "continue"})
+    transcript.tool_result("toolu_send", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\nplease continue with the plan")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    assert agent_traces(emet)[1]["links"] == [launch(first["uuid"])]
+
+
+def test_a_resume_result_in_an_entry_with_several_results_belongs_to_none_of_them(transcript, environ, emet):
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    transcript.prompt("ask it by name")
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "helper", "message": "check again"})
+    parts = [{"type": "tool_result", "tool_use_id": call, "content": "{}"} for call in ("toolu_send", "toolu_other")]
+    transcript.write({"type": "user", "message": {"role": "user", "content": parts}, "toolUseResult": {"resumedAgentId": "a1"}})
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\ncheck again")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    assert agent_traces(emet)[1]["links"] == [launch(first["uuid"])]
+
+
+def test_a_message_and_a_run_with_the_same_time_are_not_taken_for_cause_and_effect(transcript, environ, emet):
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    transcript.prompt("ask it again")
+    at = "2026-10-20T11:00:00.000Z"
+    transcript.tool_use("msg_2", "toolu_send", "SendMessage", {"to": "a1", "message": "check again"}, timestamp=at)
+    transcript.tool_result("toolu_send", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\ncheck again", timestamp=at)
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1", timestamp="2026-10-20T11:00:05.000Z")
+    hook(transcript, environ, path, "a1", "second answer")
+    assert agent_traces(emet)[1]["links"] == [launch(first["uuid"])]
+
+
+def test_a_notice_and_a_run_end_with_the_same_time_deliver_nothing(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.subagent("a1", "toolu_agent", spawnDepth=1)
+    transcript.agent_prompt(path, "dig")
+    answer = transcript.text("msg_a1_answer", "all done", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "all done")
+    transcript.notice(notice_text("a1", "toolu_agent"), timestamp=answer["timestamp"])
+    transcript.text("msg_relay", "ok")
+    run(transcript, environ)
+    assert all("links" not in env for env in turn_traces(emet))
+
+
+def test_a_notice_after_a_switch_out_of_metadata_mode_delivers_no_run_that_was_never_sent(transcript, environ, emet):
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    background_agent(transcript, environ, emet)
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "full"
+    transcript.notice(notice_text("a1", "toolu_agent"))
+    transcript.text("msg_relay", "ok")
+    run(transcript, environ)
+    assert agent_traces(emet) == [] and all("links" not in env for env in emet.envelopes)

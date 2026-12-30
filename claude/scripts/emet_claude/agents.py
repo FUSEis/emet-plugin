@@ -324,9 +324,10 @@ def resumed_ids(items: Items) -> Dict[str, Set[str]]:
         if entry.get("type") != "user" or not isinstance(result, dict):
             continue
         named = {value for value in (result.get("resumedAgentId"), result.get("revivedAgentId")) if isinstance(value, str)}
-        for part in transcript.content_parts(entry):
-            if part.get("type") == "tool_result" and isinstance(part.get("tool_use_id"), str):
-                found.setdefault(part["tool_use_id"], set()).update(named)
+        parts = [part for part in transcript.content_parts(entry) if part.get("type") == "tool_result"]
+        # With several results in the entry, it cannot be told which one the toolUseResult describes
+        if len(parts) == 1 and isinstance(parts[0].get("tool_use_id"), str):
+            found.setdefault(parts[0]["tool_use_id"], set()).update(named)
     return found
 
 
@@ -337,10 +338,16 @@ def sent_to(call: Dict[str, Any], resumed: Set[str], agent: str) -> bool:
     return call.get("name") == SEND_TOOL and (agent in named or agent in resumed)
 
 
+def carries(prompt: str, text: str) -> bool:
+    """Says whether the message is a whole line or more of the prompt, so a short message is not found inside other words."""
+    return re.search(rf"(?m)^{re.escape(text)}$", prompt) is not None
+
+
 def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tuple[str, str, str]]:
     """Returns (trace id, agent id, call id) of the SendMessage call that resumed the run, or None when it cannot be told for sure.
 
-    The call must go to the run's agent, come before the run, and its text must be in the message that started the run.
+    The call must go to the run's agent and come strictly before the run.
+    Its text must stand as whole lines in the message that started the run.
     The latest such call wins. call_id, when given, is the one call asked about, as a notice names it.
     """
     prompt = transcript.text_of(run.items[0][1]) if run.items else ""
@@ -352,7 +359,7 @@ def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tupl
             text = message_of(call)
             if call_id and call["id"] != call_id:
                 continue
-            if at is None or not text or text not in prompt or at.timestamp() > run.started:
+            if at is None or not text or not carries(prompt, text) or at.timestamp() >= run.started:
                 continue
             if not sent_to(call, resumed.get(call["id"], set()), run.agent_id):
                 continue
@@ -401,11 +408,14 @@ def run_links(session: Path, run: Run, turns: List[Items]) -> List[Dict[str, Any
     return [link("launched_by", trace_id, outer, call)]
 
 
-def deliveries(session: Path, notices: List[Tuple[str, str]], at: float, load_turns: Callable[[], List[Items]]) -> List[Dict[str, Any]]:
+def deliveries(
+    session: Path, notices: List[Tuple[str, str]], at: float, load_turns: Callable[[], List[Items]], cutoff: float = 0.0
+) -> List[Dict[str, Any]]:
     """Returns one delivers link for each finished subagent run a notice entry relays, with the trace id the run is sent under.
 
     A run is named only when the notice's tool call is the one that started it (the Agent call for the first run, the
-    SendMessage call that resumed it for the others) and the run ended before the notice. Anything else is left out.
+    SendMessage call that resumed it for the others), the run ended strictly before the notice, and it started after the cutoff
+    below which runs are not sent. Anything else is left out.
     load_turns reads the session's turns, and is called only when a resumed run has to be found.
     """
     found: List[Dict[str, Any]] = []
@@ -418,7 +428,7 @@ def deliveries(session: Path, notices: List[Tuple[str, str]], at: float, load_tu
             read = None
         if meta is None or read is None or not read[0]:
             continue
-        runs = [run for run in runs_of(path, meta, read[0]) if run.complete and run.ended <= at]
+        runs = [run for run in runs_of(path, meta, read[0]) if run.complete and run.ended < at and run.started > cutoff]
         match = [run for run in runs if run.index == 0 and meta.get("toolUseId") == call]
         if not match:
             sources = other_sources(session, load_turns(), task) if any(run.index > 0 for run in runs) else []

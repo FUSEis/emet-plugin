@@ -511,6 +511,12 @@ def process(
 
         # The poller's own record of its wakes, which a turn must follow to be taken for one a wake started
         handed = checks.handed_times(root, session_id) if turns else []
+        # What send_agents skips below: nothing written in metadata mode, or before the change out of it, is sent
+        cutoff = (
+            pause.clock()
+            if config.capture_mode == "metadata" or state.get("capture_mode") == "metadata"
+            else number(state.get("agents_from"))
+        )
         if head and state.get("last_trace"):
             tail = attempt(partial(envelope.for_tail, config, builder, session_id, state["last_trace"], head, "turn", cwd))
             if tail is not None:
@@ -523,7 +529,7 @@ def process(
             named = pending.plain(turn[0][1].get("promptId"))
             if named:
                 sent = [item for item in sent if item != named] + [named]
-            made = attempt(partial(envelope.for_turn, config, builder, session_id, turn, cwd, handed))
+            made = attempt(partial(envelope.for_turn, config, builder, session_id, turn, cwd, handed, cutoff))
             if made is None:
                 # Whatever is added to this turn later must not join the turn before it
                 state["last_trace"] = ""

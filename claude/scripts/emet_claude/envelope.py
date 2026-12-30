@@ -174,10 +174,12 @@ def for_turn(
     turn: List[Tuple[int, transcript.Entry]],
     cwd: str,
     handed: Sequence[float] = (),
+    agents_from: float = 0.0,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Returns the trace id and the envelopes of one turn.
 
     handed holds the times the poller handed a report to Claude in this session, which a turn a wake started must follow.
+    agents_from is the time before which no subagent run is sent, so no link names one.
     Raises timestamps.Unreadable for a turn with no time that can be read."""
     first = turn[0][1]
     times = timestamps.of(entry for _, entry in turn)
@@ -209,7 +211,7 @@ def for_turn(
     if transcript.by_person(first) and not woken and capture.keeps_content:
         title = capture.text(text)[0].strip().splitlines()[0][:TITLE_MAX] if text.strip() else ""
     graph: Dict[str, Any] = {"trace_role": "turn", "initiator": transcript.initiator(first, woken)}
-    deliveries = notice_links(builder, first, woken)
+    deliveries = notice_links(builder, first, woken, agents_from)
     if deliveries:
         graph["links"] = deliveries
     # The turn's own identity for the poller, which cannot tell it from the order turns are delivered in
@@ -225,7 +227,7 @@ def for_turn(
     return trace_id, wrap(config, session_id, trace_id, [root, *built.spans], resource(config, first, cwd), title, local, graph)
 
 
-def notice_links(builder: Builder, first: transcript.Entry, woken: bool) -> List[Dict[str, Any]]:
+def notice_links(builder: Builder, first: transcript.Entry, woken: bool, cutoff: float = 0.0) -> List[Dict[str, Any]]:
     """Returns a delivers link for each subagent run a task notice relays. None when nothing can be told for sure, and never raises."""
     notices = [] if woken or not builder.capture.keeps_content else transcript.notified(first)
     at = timestamps.parse(first.get("timestamp"))
@@ -237,7 +239,7 @@ def notice_links(builder: Builder, first: transcript.Entry, woken: bool) -> List
         return transcript.split_turns(transcript.read_entries(path, 0)[0])[1]
 
     try:
-        return agents.deliveries(path, notices, at.timestamp(), load_turns)
+        return agents.deliveries(path, notices, at.timestamp(), load_turns, cutoff)
     except Exception:  # noqa: BLE001 - the transcript format is not a contract; the turn is still sent
         return []
 
