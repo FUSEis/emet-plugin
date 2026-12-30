@@ -345,6 +345,9 @@ def test_the_turn_after_a_wake_is_sent_and_says_which_hook_started_it(transcript
     assert root["kind"] == "turn"
     assert root["attributes"] == {"claude_code.prompt_source": "system", STARTED_BY: "report_wake"}
     assert envelope.started_by(env) == "report_wake" and envelope.started_by(first[1][0]) == ""
+    # The envelope itself says the plugin started the turn, not a person
+    assert (env["trace_role"], env["initiator"]) == ("turn", "system")
+    assert (first[1][0]["trace_role"], first[1][0]["initiator"]) == ("turn", "person")
     (model,) = by_kind(env["spans"], "model")
     assert model["is_final_output"] is True
 

@@ -380,7 +380,7 @@ def send_agents(
                     turns = transcript.split_turns(transcript.read_entries(session, 0)[0])[1]
             try:
                 parent = agents.parent_trace_id(session, meta, turns)
-                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, parent, links_of(session, run, turns))
+                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, parent, links_of(session, run, turns, cutoff))
             except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
                 storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
             else:
@@ -397,10 +397,10 @@ def send_agents(
         note_agent(state, agent_id, keys, ended, None if going or failed else end, stretches)
 
 
-def links_of(session: Path, run: agents.Run, turns: List[List[Tuple[int, transcript.Entry]]]) -> List[Dict[str, Any]]:
+def links_of(session: Path, run: agents.Run, turns: List[List[Tuple[int, transcript.Entry]]], cutoff: float = 0.0) -> List[Dict[str, Any]]:
     """Returns the link that makes a run's parent. A run whose parent cannot be found is still sent, with no link."""
     try:
-        return agents.run_links(session, run, turns)
+        return agents.run_links(session, run, turns, cutoff)
     except Exception:  # noqa: BLE001 - the transcript format is not a contract
         return []
 

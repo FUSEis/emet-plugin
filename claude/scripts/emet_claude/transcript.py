@@ -159,7 +159,10 @@ def is_notice(entry: Entry) -> bool:
 
 
 def initiator(entry: Entry, woken: bool) -> str:
-    """Returns who started the turn, in the words Emet's envelope uses: person, schedule, notification, system or automated."""
+    """Returns who started the turn, in the words Emet's envelope uses: person, schedule, notification, system or automated.
+
+    "" for a prompt source this plugin does not know, so the field is left out and Emet decides.
+    """
     if woken or entry.get("isCompactSummary"):
         return "system"
     if on_schedule(entry):
@@ -167,7 +170,10 @@ def initiator(entry: Entry, woken: bool) -> str:
     if is_notice(entry):
         return "notification"
     # Any other prompt Claude Code generated, such as a message from another session
-    return "automated" if entry.get("promptSource") == "system" else "person"
+    source = entry.get("promptSource")
+    if source == "system":
+        return "automated"
+    return "person" if source is None or source == "sdk" or source in PERSON_SOURCES else ""
 
 
 def notified(entry: Entry) -> List[Tuple[str, str]]:

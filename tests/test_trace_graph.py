@@ -57,6 +57,17 @@ def test_a_turn_says_who_started_it(transcript, environ, emet, make, expected):
     assert "agent" not in sent and "links" not in sent
 
 
+def test_a_turn_with_an_unknown_prompt_source_sends_no_initiator(transcript, environ, emet):
+    transcript.prompt("hi", "from_a_newer_claude_code")
+    transcript.text("msg_1", "ok")
+    run(transcript, environ)
+    (sent,) = emet.envelopes
+    assert sent["trace_role"] == "turn" and "initiator" not in sent
+    assert reader.initiator({"type": "user", "promptSource": "future"}, False) == ""
+    assert reader.initiator({"type": "user", "promptSource": "sdk"}, False) == "person"
+    assert reader.initiator({"type": "user"}, False) == "person"
+
+
 def test_a_turn_a_wake_started_is_system():
     entry = {"type": "user", "promptSource": "system", "turnOrigin": "task_notification", "origin": {"kind": "task-notification"}}
     assert reader.initiator(entry, True) == "system"
@@ -123,6 +134,70 @@ def test_a_nested_run_is_launched_by_the_outer_run(transcript, environ, emet):
         }
     ]
     assert "parent_agent_id" not in parent["agent"] and parent["links"][0]["kind"] == "launched_by" and "agent_id" not in parent["links"][0]
+
+
+def nested_pair(transcript, environ):
+    launching_turn(transcript)
+    outer = transcript.subagent("a1", "toolu_agent", spawnDepth=1)
+    transcript.agent_prompt(outer, "Ask a helper")
+    transcript.tool_use("msg_o1", "toolu_inner", "Agent", {"prompt": "echo"}, path=outer, isSidechain=True)
+    inner = transcript.finished_subagent("a2", "toolu_inner", "echo", "nested answer", spawnDepth=2, parentAgentId="a1")
+    transcript.tool_result("toolu_inner", "nested answer", path=outer, isSidechain=True)
+    transcript.text("msg_o2", "The helper said: nested answer", path=outer, isSidechain=True)
+    return outer, inner
+
+
+def test_a_run_launched_by_an_outer_run_that_was_never_sent_names_the_agent_but_no_trace(transcript, environ):
+    outer, inner = nested_pair(transcript, environ)
+    _, turns = reader.split_turns(reader.read_entries(transcript.path, 0)[0])
+    meta = agents.meta_of(inner)
+    (nested,) = agents.runs_of(inner, meta, reader.read_subagent(transcript.path, inner)[0])
+    (parent,) = agents.runs_of(outer, agents.meta_of(outer), reader.read_subagent(transcript.path, outer)[0])
+    sent = agents.run_links(transcript.path, nested, turns, parent.started - 1)
+    assert sent[0]["trace_id"] == parent.trace_id and sent[0]["span_id"] == "tool.toolu_inner"
+    for cutoff in (parent.started, parent.started + 1):
+        (unsent,) = agents.run_links(transcript.path, nested, turns, cutoff)
+        assert unsent == {"kind": "launched_by", "agent_id": "a1", "tool_call_id": "toolu_inner"}
+    assert agents.run_links(transcript.path, nested, turns) == sent, "no cutoff means every run was sent"
+
+
+def test_a_resume_by_a_run_that_was_never_sent_names_the_agent_but_no_trace(transcript, environ):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    sender = transcript.subagent("a2", "toolu_b", spawnDepth=1)
+    transcript.agent_prompt(sender, "Ask the first agent again")
+    transcript.tool_use("msg_s", "toolu_send", "SendMessage", {"to": "a1", "message": "check again"}, path=sender, isSidechain=True)
+    transcript.tool_result("toolu_send", "{}", path=sender, isSidechain=True, tool_use_result={"success": True, "resumedAgentId": "a1"})
+    transcript.text("msg_s2", "asked", path=sender, isSidechain=True)
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\ncheck again")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    _, turns = reader.split_turns(reader.read_entries(transcript.path, 0)[0])
+    runs = agents.runs_of(path, agents.meta_of(path), reader.read_subagent(transcript.path, path)[0])
+    again = next(item for item in runs if item.index == 1)
+    (parent,) = agents.runs_of(sender, agents.meta_of(sender), reader.read_subagent(transcript.path, sender)[0])
+    (sent,) = agents.run_links(transcript.path, again, turns, parent.started - 1)
+    assert (sent["kind"], sent["trace_id"], sent["agent_id"]) == ("resumed_by", parent.trace_id, "a2")
+    (unsent,) = agents.run_links(transcript.path, again, turns, parent.started)
+    assert unsent == {"kind": "resumed_by", "agent_id": "a2", "tool_call_id": "toolu_send"}
+
+
+def test_a_nested_run_sent_after_a_switch_out_of_metadata_mode_names_no_trace_of_the_outer_run_that_was_not_sent(
+    transcript, environ, emet, clock
+):
+    outer, inner = nested_pair(transcript, environ)
+    (nested,) = agents.runs_of(inner, agents.meta_of(inner), reader.read_subagent(transcript.path, inner)[0])
+    (parent,) = agents.runs_of(outer, agents.meta_of(outer), reader.read_subagent(transcript.path, outer)[0])
+    assert parent.started < nested.started
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "metadata"
+    run(transcript, environ)
+    # The first run after the switch sets the time before which no run is sent: between the two
+    environ["CLAUDE_PLUGIN_OPTION_CAPTURE_MODE"] = "sanitized"
+    clock.now = (parent.started + nested.started) / 2
+    hook(transcript, environ, inner, "a2", "nested answer")
+    hook(transcript, environ, outer, "a1", "The helper said: nested answer")
+    (sent,) = agent_traces(emet)
+    assert sent["agent"]["id"] == "a2"
+    assert sent["links"] == [{"kind": "launched_by", "agent_id": "a1", "tool_call_id": "toolu_inner"}]
 
 
 def resumed_agent(transcript, environ, message="check again", result=True):
@@ -278,6 +353,29 @@ def test_the_notification_of_a_resumed_run_names_the_run_the_message_started(tra
     assert second["links"] == [{"kind": "delivers", "trace_id": again["trace_id"], "agent_id": "a1"}]
     # The first call's run ended before this notice too, and is the one that call started
     assert third["links"] == [{"kind": "delivers", "trace_id": original["trace_id"], "agent_id": "a1"}]
+
+
+def test_a_notice_naming_an_earlier_call_than_the_one_that_resumed_the_run_delivers_nothing(transcript, environ, emet):
+    launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    for number in (1, 2):
+        transcript.prompt(f"ask it again, time {number}")
+        transcript.tool_use(f"msg_s{number}", f"toolu_send{number}", "SendMessage", {"to": "a1", "message": "check again"})
+        transcript.tool_result(f"toolu_send{number}", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    transcript.agent_prompt(path, "The coordinator sent a message while you were working:\ncheck again")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1")
+    hook(transcript, environ, path, "a1", "second answer")
+    transcript.notice(notice_text("a1", "toolu_send1", "second answer"))
+    transcript.text("msg_relay1", "ok")
+    transcript.notice(notice_text("a1", "toolu_send2", "second answer"))
+    transcript.text("msg_relay2", "ok")
+    run(transcript, environ)
+    _, again = agent_traces(emet)
+    first, second = [env for env in turn_traces(emet) if env["initiator"] == "notification"]
+    assert again["links"][0]["tool_call_id"] == "toolu_send2"
+    assert "links" not in first, "the run was resumed by the second call, not the first"
+    assert second["links"] == [{"kind": "delivers", "trace_id": again["trace_id"], "agent_id": "a1"}]
 
 
 def test_one_notice_relaying_two_runs_delivers_both(transcript, environ, emet):

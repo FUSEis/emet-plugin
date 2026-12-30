@@ -210,7 +210,8 @@ def for_turn(
     title = ""
     if transcript.by_person(first) and not woken and capture.keeps_content:
         title = capture.text(text)[0].strip().splitlines()[0][:TITLE_MAX] if text.strip() else ""
-    graph: Dict[str, Any] = {"trace_role": "turn", "initiator": transcript.initiator(first, woken)}
+    started = transcript.initiator(first, woken)
+    graph: Dict[str, Any] = {"trace_role": "turn", **({"initiator": started} if started else {})}
     deliveries = notice_links(builder, first, woken, agents_from)
     if deliveries:
         graph["links"] = deliveries

@@ -287,7 +287,7 @@ def agent_sources(session: Path, agent: str) -> List[Source]:
     path = transcript.session_folder(session) / "subagents" / f"agent-{agent}.jsonl"
     meta = meta_of(path) if agent_id(agent) else None
     try:
-        read = transcript.read_subagent(session, path, 0) if meta is not None else None
+        read = transcript.read_subagent(session, path) if meta is not None else None
     except OSError:
         read = None
     if meta is None or read is None or not read[0]:
@@ -348,13 +348,12 @@ def carries(prompt: str, text: str) -> bool:
     return re.search(rf"(?m)^[ \t]*{re.escape(text)}[ \t]*$", prompt) is not None
 
 
-def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tuple[str, str, str]]:
+def resumer(run: Run, sources: List[Source]) -> Optional[Tuple[str, str, str]]:
     """Returns (trace id, agent id, call id) of the SendMessage call that resumed the run, or None when it cannot be told for sure.
 
     The call must go to the run's agent and come strictly before the run.
     Its text must stand as whole lines in the message that started the run.
     The latest such call wins, and two calls at the same latest time give None.
-    call_id, when given, is the one call asked about, as a notice names it.
     """
     prompt = transcript.text_of(run.items[0][1]) if run.items else ""
     best: Optional[Tuple[float, Tuple[str, str, str]]] = None
@@ -364,8 +363,6 @@ def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tupl
         for entry, call in tool_uses(items):
             at = timestamps.parse(entry.get("timestamp"))
             text = message_of(call)
-            if call_id and call["id"] != call_id:
-                continue
             if at is None or not text or not carries(prompt, text) or at.timestamp() >= run.started:
                 continue
             if not sent_to(call, resumed.get(call["id"], set()), run.agent_id):
@@ -401,19 +398,38 @@ def link(kind: str, trace_id: str, agent: str, call_id: str) -> Dict[str, Any]:
     return found
 
 
-def run_links(session: Path, run: Run, turns: List[Items]) -> List[Dict[str, Any]]:
+def never_sent(session: Path, owner: str, trace_id: str, cutoff: float) -> bool:
+    """Says whether the run of a subagent that holds the call was started at or before the cutoff, so no trace of it was sent."""
+    if not owner or not cutoff:
+        return False
+    path = transcript.session_folder(session) / "subagents" / f"agent-{owner}.jsonl"
+    meta = meta_of(path) if agent_id(owner) else None
+    try:
+        read = transcript.read_subagent(session, path) if meta is not None else None
+    except OSError:
+        read = None
+    if meta is None or read is None or not read[0]:
+        return False
+    return any(run.trace_id == trace_id and run.started <= cutoff for run in runs_of(path, meta, read[0]))
+
+
+def run_links(session: Path, run: Run, turns: List[Items], cutoff: float = 0.0) -> List[Dict[str, Any]]:
     """Returns the one link that makes a run's parent: resumed_by the SendMessage call that resumed it, else launched_by the Agent call.
 
     An envelope holds one such link. A resumed run whose resuming call cannot be told for sure keeps the launch of the first run.
+    A parent that is a run started at or before the cutoff was never sent, so the link names the agent and the call but no trace.
     """
     if run.index > 0:
         found = resumer(run, other_sources(session, turns, run.agent_id))
         if found:
-            return [link("resumed_by", found[0], found[1], found[2])]
+            trace_id = "" if never_sent(session, found[1], found[0], cutoff) else found[0]
+            return [link("resumed_by", trace_id, found[1], found[2])]
     call = run.meta.get("toolUseId")
     if not isinstance(call, str) or not call:
         return []
     trace_id, outer = launcher(session, run.meta, turns)
+    if never_sent(session, outer, trace_id, cutoff):
+        trace_id = ""
     return [link("launched_by", trace_id, outer, call)]
 
 
@@ -434,7 +450,7 @@ def deliveries(
         path = transcript.session_folder(session) / "subagents" / f"agent-{task}.jsonl"
         meta = meta_of(path) if agent_id(task) else None
         try:
-            read = transcript.read_subagent(session, path, 0) if meta is not None else None
+            read = transcript.read_subagent(session, path) if meta is not None else None
         except OSError:
             read = None
         if meta is None or read is None or not read[0]:
@@ -443,7 +459,8 @@ def deliveries(
         match = [run for run in runs if run.index == 0 and meta.get("toolUseId") == call]
         if not match:
             sources = other_sources(session, load_turns(), task) if any(run.index > 0 for run in runs) else []
-            match = [run for run in runs if run.index > 0 and resumer(run, sources, call)][-1:]
+            # The run's own resuming call, found among all calls: a notice naming an earlier call that was not the one does not match
+            match = [run for run in runs if run.index > 0 and (resumer(run, sources) or ("", "", ""))[2] == call][-1:]
         if match:
             item = link("delivers", match[-1].trace_id, task, "")
             if item not in found:
