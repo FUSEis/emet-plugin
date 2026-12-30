@@ -5,9 +5,13 @@ import re
 
 import pytest
 
-from emet_claude import agents, commands, envelope
+from emet_claude import agents, commands, envelope, storage
 from emet_claude import transcript as reader
 from test_agents import agent_traces, hook, launching_turn
+
+
+def agents_state_file(environ):
+    return storage.data_dir(environ) / "state" / "session-1.json"
 
 
 def run(transcript, environ):
@@ -145,6 +149,21 @@ def nested_pair(transcript, environ):
     transcript.tool_result("toolu_inner", "nested answer", path=outer, isSidechain=True)
     transcript.text("msg_o2", "The helper said: nested answer", path=outer, isSidechain=True)
     return outer, inner
+
+
+def test_a_forgotten_outer_run_was_sent_so_a_link_to_it_still_names_its_trace(transcript, environ, emet, monkeypatch):
+    monkeypatch.setattr(commands, "MAX_TRACKED_AGENTS", 1)
+    outer, inner = nested_pair(transcript, environ)
+    hook(transcript, environ, outer, "a1", "The helper said: nested answer")
+    parent = next(env for env in agent_traces(emet) if env["trace_id"].startswith("agent-a1-"))
+    # Only one subagent is remembered, so the outer one is forgotten
+    assert list(commands.agent_runs(json.loads(agents_state_file(environ).read_text(encoding="utf-8")))) == ["a2"]
+    transcript.agent_prompt(inner, "again", isMeta=True, origin={"kind": "coordinator"})
+    transcript.text("msg_again", "second answer", path=inner, isSidechain=True, agentId="a2")
+    hook(transcript, environ, inner, "a2", "second answer")
+    again = agent_traces(emet)[-1]
+    assert again["links"] and all(link.get("trace_id") for link in again["links"] if link["kind"] == "launched_by")
+    assert any(link.get("trace_id") == parent["trace_id"] for link in again["links"])
 
 
 def test_a_run_launched_by_an_outer_run_that_was_never_sent_names_the_agent_but_no_trace(transcript, environ):

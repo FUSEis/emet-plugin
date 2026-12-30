@@ -325,6 +325,8 @@ def send_agents(
             continue
         # Read again at each file: remembering a subagent can move it
         cutoff = max(number(state.get("agents_from")), number(state.get("agents_forgotten")))
+        # Only what was never sent has no trace to link to; a forgotten subagent was sent
+        unsent_from = number(state.get("agents_from"))
         try:
             info = file.stat()
         except OSError:
@@ -380,7 +382,7 @@ def send_agents(
                     turns = transcript.split_turns(transcript.read_entries(session, 0)[0])[1]
             try:
                 parent = agents.parent_trace_id(session, meta, turns)
-                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, parent, links_of(session, run, turns, cutoff))
+                envelopes = envelope.for_agent(config, builder, session_id, run, cwd, parent, links_of(session, run, turns, unsent_from))
             except Exception as error:  # noqa: BLE001 - the transcript format is not a contract
                 storage.log(root, f"subagent skipped {type(error).__name__}, {agent_id}")
             else:
