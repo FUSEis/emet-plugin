@@ -32,8 +32,6 @@ NOTICE_ORIGINS = ("task_notification", "task-notification")
 NOTIFICATION = re.compile(
     r"^<task-notification>\s*<task-id>([A-Za-z0-9_-]{1,100})</task-id>\s*<tool-use-id>([A-Za-z0-9_.:-]{1,255})</tool-use-id>", re.M
 )
-# Emet takes at most 16 links in one batch
-NOTIFICATIONS_MAX = 16
 # How much of a prompt is searched for the plugin's own sentence; a wake is far shorter
 WAKE_SCAN = 64 * 1024
 # How long after the poller handed a report to Claude a turn can still be the one that wake started
@@ -184,7 +182,7 @@ def notified(entry: Entry) -> List[Tuple[str, str]]:
     for match in NOTIFICATION.finditer(text_of(entry)[:WAKE_SCAN]):
         if (match.group(1), match.group(2)) not in found:
             found.append((match.group(1), match.group(2)))
-    return found[:NOTIFICATIONS_MAX]
+    return found
 
 
 def started_by_wake(entry: Entry, handed: Sequence[float] = ()) -> bool:

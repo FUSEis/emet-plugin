@@ -333,8 +333,6 @@ def test_notified_reads_only_a_system_notice():
     assert reader.notified({**notice, "promptSource": "typed"}) == []
     assert reader.notified({**notice, "turnOrigin": "human"}) == []
     assert reader.notified({**notice, "message": {"content": "<task-notification>\n<task-id>a b</task-id>"}}) == []
-    many = "\n".join(notice_text(f"a{index}", f"toolu_{index}") for index in range(40))
-    assert len(reader.notified({**notice, "message": {"content": many}})) == reader.NOTIFICATIONS_MAX
 
 
 def test_a_short_message_found_inside_a_longer_prompt_does_not_resume_the_run(transcript, environ, emet):
@@ -398,3 +396,46 @@ def test_a_notice_after_a_switch_out_of_metadata_mode_delivers_no_run_that_was_n
     transcript.text("msg_relay", "ok")
     run(transcript, environ)
     assert agent_traces(emet) == [] and all("links" not in env for env in emet.envelopes)
+
+
+def test_two_messages_with_the_same_text_and_time_resume_nothing_for_sure(transcript, environ, emet):
+    first = launching_turn(transcript)
+    path = transcript.finished_subagent("a1", "toolu_agent", answer="first answer", spawnDepth=1)
+    hook(transcript, environ, path, "a1", "first answer")
+    at = "2026-10-20T11:00:00.000Z"
+    for index in (1, 2):
+        transcript.prompt("ask it again")
+        transcript.tool_use(f"msg_s{index}", f"toolu_s{index}", "SendMessage", {"to": "a1", "message": "check again"}, timestamp=at)
+        transcript.tool_result(f"toolu_s{index}", "{}", tool_use_result={"success": True, "resumedAgentId": "a1"})
+    prompt = "The coordinator sent a message while you were working:\ncheck again"
+    transcript.agent_prompt(path, prompt, timestamp="2026-10-20T11:00:01.000Z")
+    transcript.text("msg_again", "second answer", path=path, isSidechain=True, agentId="a1", timestamp="2026-10-20T11:00:05.000Z")
+    hook(transcript, environ, path, "a1", "second answer")
+    assert agent_traces(emet)[1]["links"] == [launch(first["uuid"])]
+
+
+def test_blanks_at_the_end_of_a_message_do_not_hide_the_resume():
+    assert agents.carries("The coordinator sent a message:\ncheck again \n\nAddress this first.", "check again")
+    assert not agents.carries("please check again", "check again")
+
+
+def test_notices_of_other_tasks_do_not_use_up_the_links_of_a_turn(transcript, environ, emet):
+    background_agent(transcript, environ, emet)
+    others = [notice_text(f"b{index}", f"toolu_b{index}") for index in range(20)]
+    notice = transcript.notice("\n".join([*others, notice_text("a1", "toolu_agent")]))
+    transcript.text("msg_relay", "ok")
+    run(transcript, environ)
+    relay = next(env for env in turn_traces(emet) if env["trace_id"] == notice["uuid"])
+    assert [item["agent_id"] for item in relay["links"]] == ["a1"]
+
+
+def test_a_turn_never_has_more_links_than_one_batch_may_hold(transcript, environ, emet):
+    launching_turn(transcript)
+    for index in range(agents.LINKS_MAX + 2):
+        path = transcript.finished_subagent(f"a{index}", f"toolu_{index}", answer="done", spawnDepth=1)
+        hook(transcript, environ, path, f"a{index}", "done")
+    notice = transcript.notice("\n".join(notice_text(f"a{index}", f"toolu_{index}") for index in range(agents.LINKS_MAX + 2)))
+    transcript.text("msg_relay", "ok")
+    run(transcript, environ)
+    relay = next(env for env in turn_traces(emet) if env["trace_id"] == notice["uuid"])
+    assert len(relay["links"]) == agents.LINKS_MAX

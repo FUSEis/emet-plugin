@@ -23,6 +23,8 @@ AGENT_ID_MAX = 40
 KIND = report.AGENT_KIND
 # The tool that sends a message to a running or stopped subagent, which resumes it
 SEND_TOOL = "SendMessage"
+# Emet takes at most this many links in one batch, and refuses a batch with more
+LINKS_MAX = 16
 # The server's limits on the agent part of an envelope
 RUN_ID_MAX = 64
 DEPTH_MAX = 32
@@ -339,8 +341,11 @@ def sent_to(call: Dict[str, Any], resumed: Set[str], agent: str) -> bool:
 
 
 def carries(prompt: str, text: str) -> bool:
-    """Says whether the message is a whole line or more of the prompt, so a short message is not found inside other words."""
-    return re.search(rf"(?m)^{re.escape(text)}$", prompt) is not None
+    """Says whether the message is a whole line or more of the prompt, so a short message is not found inside other words.
+
+    Blanks around it do not count, since the message is read without them.
+    """
+    return re.search(rf"(?m)^[ \t]*{re.escape(text)}[ \t]*$", prompt) is not None
 
 
 def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tuple[str, str, str]]:
@@ -348,10 +353,12 @@ def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tupl
 
     The call must go to the run's agent and come strictly before the run.
     Its text must stand as whole lines in the message that started the run.
-    The latest such call wins. call_id, when given, is the one call asked about, as a notice names it.
+    The latest such call wins, and two calls at the same latest time give None.
+    call_id, when given, is the one call asked about, as a notice names it.
     """
     prompt = transcript.text_of(run.items[0][1]) if run.items else ""
     best: Optional[Tuple[float, Tuple[str, str, str]]] = None
+    tied = False
     for trace_id, owner, items in sources:
         resumed = resumed_ids(items)
         for entry, call in tool_uses(items):
@@ -363,9 +370,11 @@ def resumer(run: Run, sources: List[Source], call_id: str = "") -> Optional[Tupl
                 continue
             if not sent_to(call, resumed.get(call["id"], set()), run.agent_id):
                 continue
-            if best is None or at.timestamp() >= best[0]:
-                best = (at.timestamp(), (trace_id, owner, call["id"]))
-    return best[1] if best else None
+            if best is None or at.timestamp() > best[0]:
+                best, tied = (at.timestamp(), (trace_id, owner, call["id"])), False
+            elif at.timestamp() == best[0] and call["id"] != best[1][2]:
+                tied = True
+    return best[1] if best and not tied else None
 
 
 def launcher(session: Path, meta: Dict[str, Any], turns: List[Items]) -> Tuple[str, str]:
@@ -420,6 +429,8 @@ def deliveries(
     """
     found: List[Dict[str, Any]] = []
     for task, call in notices:
+        if len(found) == LINKS_MAX:
+            break
         path = transcript.session_folder(session) / "subagents" / f"agent-{task}.jsonl"
         meta = meta_of(path) if agent_id(task) else None
         try:
