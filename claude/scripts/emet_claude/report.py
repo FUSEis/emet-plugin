@@ -123,7 +123,7 @@ AGENT_REPLY_RULES = (
     "Never restate a disputed claim as a plain statement.",
     "After each claim, give Emet's reason in plain words, then your reading.",
     "If the block names a claim the subagent's report does not hold, "
-    "say only that the report does not match what the subagent said. Do not repeat it.",
+    "say only that Emet's report does not match what the subagent said. Do not repeat it.",
     "You saw only the subagent's final report, never the tool results it worked from. "
     "So unless a tool result you saw whole in this session settles the claim, say you cannot tell whether it holds, and why.",
     "If output you saw whole contradicts the claim, say the claim was wrong and the value it shows. "
