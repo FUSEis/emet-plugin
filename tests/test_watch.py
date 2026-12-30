@@ -3764,6 +3764,31 @@ def test_a_flagged_report_on_a_subagents_answer_wakes_no_one_and_comes_with_the_
     assert [outcome for found, outcome, _ in outcomes(environ) if found == T1] == ["flagged", "shown"]
 
 
+def test_a_flagged_report_on_a_nested_subagents_answer_is_listed_and_never_saved_for_a_prompt(session, environ, emet, clock, capfdbinary):
+    deliver_agent(environ, clock, T1, conversation_uuid=CONVERSATION, nested=True)
+    emet.report(T1, 200, document())
+    assert stop(session, environ) == 0
+    assert capfdbinary.readouterr() == (b"", b"")
+    (check,) = checks.checks(root(environ), SESSION)
+    assert (check["outcome"], check["handed"], check["held"]) == ("flagged", False, "nested_agent")
+    assert (check["agent_id"], check["agent_type"], check["nested"]) == ("a1", "reviewer", True)
+    assert f"report {T1} not handed to Claude, nested_agent" in log(environ)
+    (listed,) = status(environ)["checks"]
+    assert (listed["agent_id"], listed["held"], listed["nested"]) == ("a1", "nested_agent", True)
+    # Its answer went to the subagent that launched it: no text is saved, so no prompt can carry it
+    assert verdicts.verdicts(root(environ), SESSION) == []
+    assert prompt(session, environ, capfdbinary, "prompt-2") == ""
+    assert checks.wakes(checks.checks(root(environ), SESSION)) == 0
+
+
+def test_a_nested_subagents_other_outcomes_are_listed_with_it_marked_as_nested(session, environ, emet, clock):
+    deliver_agent(environ, clock, T1, nested=True)
+    emet.report(T1, 200, document(status="clear"))
+    assert stop(session, environ) == 0
+    (check,) = checks.checks(root(environ), SESSION)
+    assert (check["outcome"], check["agent_id"], check["nested"]) == ("clear", "a1", True)
+
+
 def test_a_subagent_report_is_recorded_whatever_its_status_with_the_subagent_named(session, environ, emet, clock):
     words = {"clear": "clear", "clarified": "clarified", "unchecked": "unchecked", "nothing": "nothing"}
     traces = {status: str(uuid.UUID(int=number)) for number, status in enumerate(words, start=1)}

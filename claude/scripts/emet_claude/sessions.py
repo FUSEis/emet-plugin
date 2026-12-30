@@ -43,6 +43,8 @@ class Trace:
     # The subagent's id and type when the trace is its own, else ""
     agent_id: str = ""
     agent_type: str = ""
+    # Whether another subagent launched it, as the sender marked its line
+    nested: bool = False
 
 
 def started_by_hook(hook_input: Mapping[str, Any]) -> bool:
@@ -198,6 +200,7 @@ def delivered(lines: List[Dict[str, Any]], endpoint: str, by_plugin: bool = Fals
                 item.get(pending.TURN_ORIGIN) == pending.SCHEDULED,
                 agent_id,
                 agents_kind(item.get(pending.AGENT_TYPE)),
+                item.get(pending.NESTED) is True,
             ),
         )
     return list(found.values())

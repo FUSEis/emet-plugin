@@ -39,10 +39,12 @@ OWN_COMMAND = "own_command"
 # The key that marks a trace line as a turn Claude Code started on a schedule, and its one value. Such a turn is polled
 TURN_ORIGIN = "turn_origin"
 SCHEDULED = "scheduled"
-# The key that marks a trace line as a subagent's own trace, with the subagent's id. Such a trace is recorded, never polled
+# The key that marks a trace line as a subagent's own trace, with the subagent's id. Such a trace is read apart from the turns
 AGENT = "agent_id"
 # The subagent's type, kept with its id so /emet:status can name it
 AGENT_TYPE = "agent_type"
+# Marks a subagent's trace as one another subagent launched. Its answer went to that subagent, not to Claude
+NESTED = "nested"
 
 
 def plain(value: Any) -> str:
@@ -127,6 +129,7 @@ def note(
     turn_origin: str = "",
     agent_id: str = "",
     agent_type: str = "",
+    nested: bool = False,
 ) -> None:
     """Keeps the id of a turn Emet accepted, with Emet's id of its conversation when the reply gave one.
 
@@ -134,6 +137,7 @@ def note(
     prompt_id and ended name the turn itself: Claude Code's id of it and the time of its last entry.
     turn_origin is "scheduled" for a turn Claude Code started on a schedule, else "".
     agent_id names the subagent when the trace is its own, else "". agent_type is its type, when it has a plain one.
+    nested says another subagent launched it.
     """
     item: Dict[str, Union[str, int]] = {"trace_uuid": trace_uuid, "at": storage.now(), "endpoint": endpoint}
     if conversation_uuid:
@@ -150,6 +154,8 @@ def note(
         item[AGENT] = agent_id
         if agent_type:
             item[AGENT_TYPE] = agent_type
+        if nested:
+            item[NESTED] = True
     append(root, session_id, item, once=trace_uuid)
 
 

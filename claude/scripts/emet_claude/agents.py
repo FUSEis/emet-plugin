@@ -55,6 +55,12 @@ def agent_id(value: Any) -> str:
     return named if len(named) <= AGENT_ID_MAX else ""
 
 
+def nested(meta: Dict[str, Any]) -> bool:
+    """Says whether another subagent launched this one: its meta names a parent agent or a depth over 1."""
+    depth = meta.get("spawnDepth")
+    return bool(agent_id(meta.get("parentAgentId"))) or (type(depth) is int and depth > 1)
+
+
 def kind(value: Any) -> str:
     """Returns an agent type when it is a short plain name, else ""."""
     return value if isinstance(value, str) and KIND.fullmatch(value) else ""

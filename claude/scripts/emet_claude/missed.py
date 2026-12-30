@@ -226,7 +226,14 @@ def due(root: Path, session_id: str, saved: List[Dict[str, Any]], entries: Entri
             for verdict in [verdict for verdict in waiting if held_for(found, verdict) == kind]:
                 waiting.remove(verdict)
                 remove(root, verdict, why)
-    return sorted(waiting, key=lambda verdict: (saved_at(verdict), verdict["trace_uuid"]), reverse=True)
+
+    def newest(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return sorted(items, key=lambda verdict: (saved_at(verdict), verdict["trace_uuid"]), reverse=True)
+
+    # A verdict on the answer to the person's own turn is shown before one on a subagent's answer, then the newest first in each
+    return newest([verdict for verdict in waiting if "agent_id" not in verdict]) + newest(
+        [verdict for verdict in waiting if "agent_id" in verdict]
+    )
 
 
 def choose(raw: bytes, environ: Mapping[str, str]) -> str:

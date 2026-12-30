@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import VERSION, pause, pending, storage
 from .config import Config
-from .envelope import REPOSITORY_ATTRIBUTE, agent_of, agent_type_of, sendable, started_by, turn_identity
+from .envelope import REPOSITORY_ATTRIBUTE, agent_of, agent_type_of, nested_of, sendable, started_by, turn_identity
 
 TIMEOUT_S = 15
 KEY_CHECK_TIMEOUT_S = 5
@@ -284,6 +284,7 @@ class Sender:
                     *turn_identity(envelope),
                     agent_of(envelope),
                     agent_type_of(envelope),
+                    nested_of(envelope),
                 )
         else:
             self.failures.append(outcome)

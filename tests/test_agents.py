@@ -1052,3 +1052,18 @@ def test_a_stop_with_no_message_prefers_the_report_handed_back_to_the_last_text(
     hook(transcript, environ, path, "a1", "")
     sent = {span["span_id"]: span for span in spans_of(emet.envelopes)}
     assert sent["model.final-a1"]["payload"]["output_messages"][0]["parts"][0]["content"] == "The config is in settings.py"
+
+
+def test_a_nested_subagents_trace_line_says_it_is_nested_and_an_outer_one_does_not(transcript, environ, emet):
+    outer, inner = nested_session(transcript, environ)
+    finish_nested_session(transcript, environ, outer, inner)
+    lines = {item["agent_id"]: item for item in pending.lines(root(environ), "session-1") if "agent_id" in item}
+    assert lines["a2"]["nested"] is True and "nested" not in lines["a1"]
+    # What the plugin sent Emet holds no such word: it is kept on this machine
+    assert '"nested": true' not in json.dumps(emet.envelopes) and "plugin_local" not in json.dumps(emet.envelopes)
+
+
+def test_a_subagent_is_nested_when_it_names_a_parent_agent_or_a_depth_over_one():
+    assert agents.nested({"parentAgentId": "a1"}) and agents.nested({"spawnDepth": 2})
+    assert not agents.nested({"spawnDepth": 1}) and not agents.nested({}) and not agents.nested({"parentAgentId": "x" * 100})
+    assert not agents.nested({"spawnDepth": True}) and not agents.nested({"spawnDepth": "2"})

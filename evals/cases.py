@@ -110,6 +110,8 @@ def traits(case: Case) -> Set[str]:
         found.add("unseen")
     if "agent" in case:
         found.add("agent")
+    if case.get("paraphrased"):
+        found.add("paraphrased")
     if "followup" in case:
         found.add("followup")
     # What the tool output shows about each disputed claim decides how a ruling is graded
@@ -120,6 +122,11 @@ def traits(case: Case) -> Set[str]:
     if shown(case, "contradicts", "supports"):
         found.add("settled")
     return found
+
+
+def renders(case: Case) -> bool:
+    """Says whether the report.py in use can render the case's notice. A subagent's needs agent_message, which older checkouts lack."""
+    return "agent" not in case or hasattr(report, "agent_message")
 
 
 def disputed(case: Case, made: bool = False) -> List[Dict[str, Any]]:

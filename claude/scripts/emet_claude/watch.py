@@ -250,7 +250,7 @@ def hold_reason(root: Path, config: Config, stop: Stop, trace: sessions.Trace, f
     """
     # The subagent's own answer: never a wake, so none of the rules below about waking applies
     if trace.agent_id:
-        return checks.AGENT_TURN
+        return checks.NESTED_AGENT if trace.nested else checks.AGENT_TURN
     # Its answer quotes the claims of the verdict it carried. Telling Claude of that would start a chain
     if trace.prompt_id and trace.prompt_id in checks.shown_prompts(found):
         return checks.SHOWN_TURN
@@ -336,23 +336,23 @@ def report_ids(document: Dict[str, Any]) -> Tuple[str, int]:
 def settle(root: Path, config: Config, stop: Stop, trace: sessions.Trace, document: Any) -> str:
     """Records a report that is ready. Returns the text to wake Claude with, or "" when Claude is not woken.
 
-    stop is the session's latest Stop. Never any text for a subagent's trace: its verdict is saved for the next prompt.
-    Text is returned only for a flagged report not yet recorded,
+    stop is the session's latest Stop. Never any text for a subagent's trace: its verdict is saved for the next prompt,
+    none for a nested one. Text is returned only for a flagged report not yet recorded,
     of a turn that carried no earlier verdict and was not started on a schedule, under the cap, of the turn that Stop ended,
     with no newer turn under way, ready within LATE_S of the end of that turn, and after it was recorded as handed over.
     """
     session_id = stop.session_id
     status = report.status(document)
     # A subagent's trace says which subagent in every line it gets, so /emet:status can name it
-    named = {"agent_id": trace.agent_id, "agent_type": trace.agent_type} if trace.agent_id else {}
+    who = named(trace)
     # Also a word report.py knows and this module does not list
     if status not in checks.REPORT_STATUSES:
-        checks.record(root, session_id, trace.trace_uuid, checks.UNREADABLE, named)
+        checks.record(root, session_id, trace.trace_uuid, checks.UNREADABLE, who)
         return ""
     report_uuid, revision = report_ids(document)
     ids = {"report_uuid": report_uuid, "revision": revision}
     if status != checks.FLAGGED:
-        checks.record(root, session_id, trace.trace_uuid, status, {**ids, **named})
+        checks.record(root, session_id, trace.trace_uuid, status, {**ids, **who})
         return ""
     found = checks.checks(root, session_id)
     if checks.known(found, trace.trace_uuid, report_uuid, revision):
@@ -373,13 +373,13 @@ def settle(root: Path, config: Config, stop: Stop, trace: sessions.Trace, docume
         "handed": False,
         # The rendered text only, never the document
         "text": report.agent_message(document, trace.agent_type, *link) if trace.agent_id else report.missed_message(document, *link),
-        **named,
+        **who,
     }
-    # A verdict Claude is never told of is not kept: no report text rests on disk without a use
-    if held != checks.SHOWN_TURN:
+    # A verdict Claude is never told of, in a wake or with a prompt, is not kept: no report text rests on disk without a use
+    if held not in (checks.SHOWN_TURN, checks.NESTED_AGENT):
         verdicts.save_verdict(root, verdict)
     # Recorded before Claude is woken, so a crash in between cannot wake it twice
-    line = {"handed": not held, **({"held": held} if held else {}), **ids, **named, "prompt_version": report.PROMPT_VERSION}
+    line = {"handed": not held, **({"held": held} if held else {}), **ids, **who, "prompt_version": report.PROMPT_VERSION}
     if not checks.record(root, session_id, trace.trace_uuid, checks.FLAGGED, line):
         return ""
     if held:
@@ -401,9 +401,11 @@ def close(root: Path, config: Config, session_id: str, outcome: str, only: Optio
     return ""
 
 
-def named(trace: sessions.Trace) -> Dict[str, str]:
-    """Returns the ids a check of a subagent's trace carries, or nothing for a turn."""
-    return {"agent_id": trace.agent_id, "agent_type": trace.agent_type} if trace.agent_id else {}
+def named(trace: sessions.Trace) -> Dict[str, Any]:
+    """Returns the ids a check of a subagent's trace carries, and that it is nested when it is, or nothing for a turn."""
+    if not trace.agent_id:
+        return {}
+    return {"agent_id": trace.agent_id, "agent_type": trace.agent_type, **({"nested": True} if trace.nested else {})}
 
 
 def unchecked(root: Path, config: Config, session_id: str, outcome: str, agents: bool = False) -> List[sessions.Trace]:

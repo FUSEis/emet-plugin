@@ -1032,7 +1032,7 @@ def test_a_turn_that_carried_a_verdict_is_the_first_reason_a_report_is_held_for(
     trace = sessions.Trace(T1, clock.now, "", "prompt-1", clock.now - watch.LATE_S - 1)
     found = checks.checks(root(environ), SESSION)
     assert watch.hold_reason(root(environ), config.load(environ), latest, trace, found) == checks.SHOWN_TURN
-    assert f"`{checks.SHOWN_TURN}`" in checks.__doc__ and "The first of the five that applies" in checks.__doc__
+    assert f"`{checks.SHOWN_TURN}`" in checks.__doc__ and "The first of the seven that applies" in checks.__doc__
     # A trace that names no turn is never taken for one that carried a verdict
     check(environ, clock.now, T3, "shown", prompt_id="")
     unnamed = sessions.Trace(T1, clock.now, "", "", clock.now)
@@ -1073,6 +1073,17 @@ def test_a_flagged_report_on_a_subagents_answer_comes_with_the_next_prompt_with_
     # The showing replaces the flagged entry in the status file, so it still names the subagent
     shown = [item for item in checks.checks(root(environ), SESSION) if item["outcome"] == "shown"]
     assert [(item["agent_id"], item["agent_type"]) for item in shown] == [("a1", "reviewer")]
+
+
+def test_a_verdict_on_a_turn_is_shown_before_one_on_a_subagents_answer_whatever_their_times(session, environ, clock, capfdbinary):
+    turn = held(environ, clock.now, T1)
+    clock.advance(60)
+    # Saved after the turn's, as a subagent's verdict is: the turn's one held back is still the first the person sees
+    agents = [held_by_agent(environ, clock.now + step, trace) for step, trace in ((0, T2), (30, T3))]
+    assert run(session, environ, capfdbinary) == expected(turn)
+    assert run(session, environ, capfdbinary, prompt_id="prompt-3") == expected_agent(agents[1]), "then the newest of the subagents'"
+    assert run(session, environ, capfdbinary, prompt_id="prompt-4") == expected_agent(agents[0])
+    assert [trace for trace, outcome in lines(environ) if outcome == "shown"] == [T1, T3, T2]
 
 
 def test_a_verdict_on_a_subagents_answer_never_goes_into_a_subagents_own_prompt(session, environ, clock, capfdbinary):
